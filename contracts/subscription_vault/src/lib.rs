@@ -202,6 +202,21 @@ pub mod statements {
         Ok(())
     }
 
+    /// Set the global billing-statement retention policy.
+    ///
+    /// When `keep_recent` is lower than the previously configured value, every
+    /// existing subscription is compacted down to the new limit and a
+    /// compaction event is published for each subscription that had statements
+    /// pruned.
+    ///
+    /// # Arguments
+    /// * `env` — Contract environment.
+    /// * `admin` — Admin address recorded as the actor in compaction events.
+    /// * `keep_recent` — Number of most-recent statements to retain per
+    ///   subscription.
+    ///
+    /// # Errors
+    /// * [`Error::Overflow`] — Accumulated totals would overflow `i128`.
     pub fn set_retention_config(
         env: &Env,
         admin: &Address,
@@ -232,6 +247,10 @@ pub mod statements {
         Ok(())
     }
 
+    /// Return the currently configured billing-statement retention policy.
+    ///
+    /// Read-only; no authorization required. Defaults to `keep_recent = 0`
+    /// when no policy has been configured.
     pub fn get_retention_config(env: &Env) -> BillingRetentionConfig {
         env.storage()
             .instance()
@@ -2581,7 +2600,23 @@ impl SubscriptionVault {
         subscription::do_set_auto_renew(&env, subscription_id, authorizer, enabled)
     }
 
-    /// Pause a subscription.
+    /// Pause a subscription, suspending future charges until it is resumed.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription to pause.
+    /// * `authorizer` — Must be the subscription's subscriber or merchant.
+    ///
+    /// # Authorization
+    /// `authorizer` must authorize the call and be either the subscriber or
+    /// the merchant of the subscription.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Subscription does not exist.
+    /// * [`Error::Forbidden`] — `authorizer` is neither subscriber nor merchant.
+    /// * [`Error::InvalidStatusTransition`] — Subscription is not in a pausable state.
+    ///
+    /// # Events
+    /// Emits `sub_paused` with a [`SubscriptionPausedEvent`] payload.
     pub fn pause_subscription(
         env: Env,
         subscription_id: u32,
@@ -2712,7 +2747,22 @@ impl SubscriptionVault {
         Ok(())
     }
 
-    /// Archive an expired or cancelled subscription.
+    /// Archive an expired or cancelled subscription, removing it from active
+    /// storage.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription to archive.
+    /// * `authorizer` — Must be the subscriber, the merchant, or the admin.
+    ///
+    /// # Authorization
+    /// `authorizer` must authorize the call and be permitted to clean up the
+    /// subscription.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Subscription does not exist.
+    /// * [`Error::Forbidden`] — `authorizer` is not permitted to clean up.
+    /// * [`Error::InvalidStatusTransition`] — Subscription is neither expired
+    ///   nor cancelled.
     pub fn cleanup_subscription(
         env: Env,
         subscription_id: u32,
@@ -2721,7 +2771,27 @@ impl SubscriptionVault {
         subscription::do_cleanup_subscription(&env, subscription_id, authorizer)
     }
 
-    /// Initiate a transfer to a new subscriber.
+    /// Initiate a transfer of subscription ownership to a new subscriber.
+    ///
+    /// The transfer must subsequently be accepted by `to` (or vetoed by the
+    /// merchant) before `expires_at`.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription being transferred.
+    /// * `from` — Current subscriber; must authorize the call.
+    /// * `to` — Proposed new subscriber.
+    /// * `expires_at` — Ledger timestamp after which the pending transfer
+    ///   can no longer be accepted.
+    ///
+    /// # Authorization
+    /// `from` must authorize the call and match the subscription's subscriber.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Subscription does not exist.
+    /// * [`Error::Forbidden`] — `from` is not the current subscriber.
+    /// * [`Error::InvalidInput`] — `to` equals `from` or `expires_at` is in
+    ///   the past.
+    /// * [`Error::TransferAlreadyPending`] — A transfer is already pending.
     pub fn initiate_transfer(
         env: Env,
         subscription_id: u32,
@@ -2734,6 +2804,18 @@ impl SubscriptionVault {
     }
 
     /// Accept a pending transfer as the new subscriber.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription whose transfer is being accepted.
+    /// * `to` — The proposed new subscriber; must authorize the call.
+    ///
+    /// # Authorization
+    /// `to` must authorize the call and match the pending transfer's recipient.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Subscription or pending transfer does not exist.
+    /// * [`Error::Forbidden`] — `to` is not the pending recipient.
+    /// * [`Error::TransferExpired`] — The transfer window has elapsed.
     pub fn accept_transfer(env: Env, subscription_id: u32, to: Address) -> Result<(), Error> {
         let _guard = crate::reentrancy::ReentrancyGuard::lock(&env, "accept_transfer")?;
         subscription::do_accept_transfer(&env, subscription_id, to)
@@ -2743,6 +2825,16 @@ impl SubscriptionVault {
     ///
     /// Both the current `subscriber` and the `new_subscriber` must authorize
     /// the call (mutual auth).
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription being transferred.
+    /// * `subscriber` — Current subscriber; must authorize.
+    /// * `new_subscriber` — New subscriber; must also authorize.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Subscription does not exist.
+    /// * [`Error::Forbidden`] — `subscriber` is not the current subscriber.
+    /// * [`Error::InvalidInput`] — `new_subscriber` equals `subscriber`.
     pub fn transfer_subscription(
         env: Env,
         subscription_id: u32,
@@ -2755,6 +2847,16 @@ impl SubscriptionVault {
 
     /// Set (or clear, with `cap = None`) a maximum chargeable amount per
     /// billing interval for a subscription. Subscriber only.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription to configure.
+    /// * `subscriber` — Must be the subscription's subscriber and authorize.
+    /// * `cap` — Maximum amount per interval, or `None` to remove the cap.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Subscription does not exist.
+    /// * [`Error::Forbidden`] — `subscriber` is not the subscription's subscriber.
+    /// * [`Error::InvalidAmount`] — `cap` is negative.
     pub fn set_interval_spending_cap(
         env: Env,
         subscription_id: u32,
@@ -2766,17 +2868,45 @@ impl SubscriptionVault {
 
     /// Return the total amount charged to date for a subscription, accumulated
     /// from all successful charge events.
+    ///
+    /// Read-only; no authorization required. Returns `0` for unknown
+    /// subscriptions.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription to query.
     pub fn get_total_charged(env: Env, subscription_id: u32) -> i128 {
         queries::get_total_charged(&env, subscription_id)
     }
 
-    /// Veto a pending transfer as the merchant.
+    /// Veto a pending transfer as the merchant, cancelling it.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription whose pending transfer is vetoed.
+    /// * `merchant` — Must be the subscription's merchant and authorize.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Subscription or pending transfer does not exist.
+    /// * [`Error::Forbidden`] — `merchant` is not the subscription's merchant.
     pub fn veto_transfer(env: Env, subscription_id: u32, merchant: Address) -> Result<(), Error> {
         let _guard = crate::reentrancy::ReentrancyGuard::lock(&env, "veto_transfer")?;
         subscription::do_veto_transfer(&env, subscription_id, merchant)
     }
 
-    /// Merchant-initiated one-off charge.
+    /// Merchant-initiated one-off charge against a subscription.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription to charge.
+    /// * `merchant` — Must be the subscription's merchant and authorize.
+    /// * `amount` — Amount to charge; must be positive.
+    /// * `idem_key` — Optional idempotency key; a repeated key is rejected.
+    ///
+    /// # Errors
+    /// * [`Error::EmergencyStop`] — Emergency stop is active.
+    /// * [`Error::NotFound`] — Subscription does not exist.
+    /// * [`Error::Forbidden`] — `merchant` is not the subscription's merchant.
+    /// * [`Error::InvalidAmount`] — `amount` is zero or negative.
+    /// * [`Error::InsufficientBalance`] — Subscriber balance is insufficient.
+    /// * [`Error::DuplicateIdempotencyKey`] — `idem_key` was already used.
     pub fn charge_one_off(
         env: Env,
         subscription_id: u32,
@@ -2828,6 +2958,15 @@ impl SubscriptionVault {
     ///
     /// Already-bound coupons that are revoked will be silently skipped during
     /// charge calculation to avoid blocking billing.
+    ///
+    /// # Arguments
+    /// * `merchant` — Coupon owner; must authorize the call.
+    /// * `code` — Coupon code to revoke.
+    ///
+    /// # Errors
+    /// * [`Error::EmergencyStop`] — Emergency stop is active.
+    /// * [`Error::NotFound`] — Coupon does not exist.
+    /// * [`Error::Forbidden`] — `merchant` does not own the coupon.
     pub fn revoke_coupon(env: Env, merchant: Address, code: Symbol) -> Result<(), Error> {
         require_not_emergency_stop(&env)?;
         coupon::revoke_coupon(&env, merchant, code)
@@ -2836,6 +2975,19 @@ impl SubscriptionVault {
     /// Bind a coupon code to a subscription.
     ///
     /// Only the subscriber can call this. A subscription can hold at most one bound coupon.
+    ///
+    /// # Arguments
+    /// * `subscriber` — Subscription's subscriber; must authorize the call.
+    /// * `subscription_id` — Subscription to bind the coupon to.
+    /// * `code` — Coupon code to bind.
+    ///
+    /// # Errors
+    /// * [`Error::EmergencyStop`] — Emergency stop is active.
+    /// * [`Error::NotFound`] — Subscription or coupon does not exist.
+    /// * [`Error::Forbidden`] — `subscriber` is not the subscription's subscriber.
+    /// * [`Error::CouponExpired`] — Coupon has expired.
+    /// * [`Error::CouponExhausted`] — Coupon redemption limit reached.
+    /// * [`Error::CouponAlreadyApplied`] — Subscription already has a coupon.
     pub fn apply_coupon(
         env: Env,
         subscriber: Address,
@@ -2847,13 +2999,30 @@ impl SubscriptionVault {
     }
 
     /// Get details of a specific coupon.
+    ///
+    /// Read-only; no authorization required. Returns `None` if the coupon does
+    /// not exist.
+    ///
+    /// # Arguments
+    /// * `code` — Coupon code to look up.
     pub fn get_coupon(env: Env, code: Symbol) -> Option<Coupon> {
         coupon::get_coupon(&env, code)
     }
 
     // ── Charging ──────────────────────────────────────────────────────────────
 
-    /// Charge a subscription for one interval.
+    /// Charge a subscription for one billing interval.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription to charge.
+    /// * `idem_key` — Optional idempotency key; a repeated key is rejected.
+    ///
+    /// # Errors
+    /// * [`Error::EmergencyStop`] — Emergency stop is active.
+    /// * [`Error::NotFound`] — Subscription does not exist.
+    /// * [`Error::InvalidStatusTransition`] — Subscription is not chargeable.
+    /// * [`Error::InsufficientBalance`] — Subscriber balance is insufficient.
+    /// * [`Error::DuplicateIdempotencyKey`] — `idem_key` was already used.
     pub fn charge_subscription(
         env: Env,
         subscription_id: u32,
@@ -2871,7 +3040,18 @@ impl SubscriptionVault {
         Ok(result)
     }
 
-    /// Charge metered usage.
+    /// Charge metered usage against a subscription.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription to charge.
+    /// * `usage_amount` — Usage amount to charge; must be positive.
+    ///
+    /// # Errors
+    /// * [`Error::EmergencyStop`] — Emergency stop is active.
+    /// * [`Error::NotFound`] — Subscription does not exist.
+    /// * [`Error::InvalidAmount`] — `usage_amount` is zero or negative.
+    /// * [`Error::UsageCapExceeded`] — Configured usage cap would be exceeded.
+    /// * [`Error::RateLimitExceeded`] — Configured rate limit would be exceeded.
     pub fn charge_usage(
         env: Env,
         subscription_id: u32,
@@ -2889,7 +3069,20 @@ impl SubscriptionVault {
         )
     }
 
-    /// Charge usage with reference.
+    /// Charge metered usage against a subscription, attaching a reference
+    /// string to the resulting statement.
+    ///
+    /// # Arguments
+    /// * `subscription_id` — Subscription to charge.
+    /// * `usage_amount` — Usage amount to charge; must be positive.
+    /// * `reference` — Free-form reference recorded with the charge.
+    ///
+    /// # Errors
+    /// * [`Error::EmergencyStop`] — Emergency stop is active.
+    /// * [`Error::NotFound`] — Subscription does not exist.
+    /// * [`Error::InvalidAmount`] — `usage_amount` is zero or negative.
+    /// * [`Error::UsageCapExceeded`] — Configured usage cap would be exceeded.
+    /// * [`Error::RateLimitExceeded`] — Configured rate limit would be exceeded.
     pub fn charge_usage_with_reference(
         env: Env,
         subscription_id: u32,
@@ -2902,7 +3095,20 @@ impl SubscriptionVault {
         charge_core::charge_usage_one(&env, subscription_id, usage_amount, reference, emergency_stop_active)
     }
 
-    /// Configure usage limits.
+    /// Configure usage rate limits and caps for a subscription.
+    ///
+    /// # Arguments
+    /// * `merchant` — Subscription's merchant; must authorize the call.
+    /// * `subscription_id` — Subscription to configure.
+    /// * `rate_limit_max_calls` — Maximum calls per window, or `None` to disable.
+    /// * `rate_window_secs` — Length of the rate-limit window in seconds.
+    /// * `burst_min_interval_secs` — Minimum interval between consecutive calls.
+    /// * `usage_cap_units` — Maximum cumulative usage units, or `None` for no cap.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Subscription does not exist.
+    /// * [`Error::Forbidden`] — `merchant` is not the subscription's merchant.
+    /// * [`Error::InvalidInput`] — A configured limit is out of range.
     pub fn configure_usage_limits(
         env: Env,
         merchant: Address,
@@ -2925,7 +3131,21 @@ impl SubscriptionVault {
 
     // ── Merchant ──────────────────────────────────────────────────────────────
 
-    /// Merchant withdrawal.
+    /// Withdraw accumulated funds for a merchant in the default settlement token.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant whose balance is withdrawn; must authorize.
+    /// * `amount` — Amount to withdraw; must be positive and ≤ balance.
+    ///
+    /// # Errors
+    /// * [`Error::EmergencyStop`] — Emergency stop is active.
+    /// * [`Error::NotFound`] — Token configuration is missing.
+    /// * [`Error::InvalidAmount`] — `amount` is zero or negative.
+    /// * [`Error::InsufficientBalance`] — Merchant balance is insufficient.
+    /// * [`Error::Forbidden`] — Merchant KYC was revoked.
+    ///
+    /// # Events
+    /// Emits `TOPIC_WITHDRAWN` with a [`MerchantWithdrawalEvent`] payload.
     pub fn withdraw_merchant_funds(env: Env, merchant: Address, amount: i128) -> Result<(), Error> {
         require_not_emergency_stop(&env)?;
         let _guard = crate::reentrancy::ReentrancyGuard::lock(&env, "withdraw_merchant_funds")?;
@@ -2949,6 +3169,16 @@ impl SubscriptionVault {
     }
 
     /// Withdraw merchant funds from a specific token balance.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant whose balance is withdrawn; must authorize.
+    /// * `token` — Token to withdraw.
+    /// * `amount` — Amount to withdraw; must be positive and ≤ balance.
+    ///
+    /// # Errors
+    /// * [`Error::EmergencyStop`] — Emergency stop is active.
+    /// * [`Error::InvalidAmount`] — `amount` is zero or negative.
+    /// * [`Error::InsufficientBalance`] — Merchant balance is insufficient.
     pub fn withdraw_merchant_funds_for_token(
         env: Env,
         merchant: Address,
@@ -2964,6 +3194,16 @@ impl SubscriptionVault {
     /// Token-specific merchant withdrawal.
     ///
     /// Retained as an alias for compatibility with existing clients.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant whose balance is withdrawn; must authorize.
+    /// * `token` — Token to withdraw.
+    /// * `amount` — Amount to withdraw; must be positive and ≤ balance.
+    ///
+    /// # Errors
+    /// * [`Error::EmergencyStop`] — Emergency stop is active.
+    /// * [`Error::InvalidAmount`] — `amount` is zero or negative.
+    /// * [`Error::InsufficientBalance`] — Merchant balance is insufficient.
     pub fn withdraw_merchant_token_funds(
         env: Env,
         merchant: Address,
@@ -2976,17 +3216,34 @@ impl SubscriptionVault {
         merchant::withdraw_merchant_funds_for_token(&env, merchant, token, amount)
     }
 
-    /// Get merchant balance.
+    /// Get a merchant's balance in the default settlement token.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to query.
     pub fn get_merchant_balance(env: Env, merchant: Address) -> i128 {
         merchant::get_merchant_balance(&env, &merchant)
     }
 
-    /// Get merchant balance by token.
+    /// Get a merchant's balance for a specific token.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to query.
+    /// * `token` — Token to query.
     pub fn get_merchant_balance_by_token(env: Env, merchant: Address, token: Address) -> i128 {
         merchant::get_merchant_balance_by_token(&env, &merchant, &token)
     }
 
-    /// Get merchant token earnings.
+    /// Get a merchant's earnings record for a specific token.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to query.
+    /// * `token` — Token to query.
     pub fn get_merchant_token_earnings(
         env: Env,
         merchant: Address,
@@ -3032,37 +3289,82 @@ impl SubscriptionVault {
         merchant::get_merchant_balance_aggregated(&env, &merchant, &token)
     }
 
-    /// Check if merchant is paused.
+    /// Check whether a merchant is paused.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to query.
     pub fn get_merchant_paused(env: Env, merchant: Address) -> bool {
         merchant::get_merchant_paused(&env, merchant)
     }
 
-    /// Blanket pause merchant.
+    /// Pause a merchant, blocking charges to all of their subscriptions.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to pause; must authorize the call.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Merchant config does not exist.
+    /// * [`Error::Forbidden`] — Caller is not permitted to pause the merchant.
     pub fn pause_merchant(env: Env, merchant: Address) -> Result<(), Error> {
         merchant::pause_merchant(&env, merchant)
     }
 
-    /// Unpause merchant.
+    /// Unpause a previously paused merchant.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to unpause; must authorize the call.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Merchant config does not exist.
+    /// * [`Error::Forbidden`] — Caller is not permitted to unpause the merchant.
     pub fn unpause_merchant(env: Env, merchant: Address) -> Result<(), Error> {
         merchant::unpause_merchant(&env, merchant)
     }
 
     /// Return the current admin-controlled tag allowlist.
+    ///
+    /// Read-only; no authorization required.
     pub fn get_tag_allowlist(env: Env) -> Vec<Symbol> {
         merchant::get_tag_allowlist(&env)
     }
 
     /// Replace the global tag allowlist. Admin-only.
+    ///
+    /// # Arguments
+    /// * `admin` — Must be the stored contract admin and authorize the call.
+    /// * `tags` — Complete replacement list of allowed tags.
+    ///
+    /// # Errors
+    /// * [`Error::Forbidden`] — `admin` is not the stored admin.
+    /// * [`Error::InvalidInput`] — A tag is empty or the list contains duplicates.
     pub fn set_tag_allowlist(env: Env, admin: Address, tags: Vec<Symbol>) -> Result<(), Error> {
         merchant::set_tag_allowlist(&env, admin, tags)
     }
 
     /// Return compliance-category tags assigned to a merchant.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to query.
     pub fn get_merchant_tags(env: Env, merchant: Address) -> Vec<Symbol> {
         merchant::get_merchant_tags(&env, merchant)
     }
 
     /// Set (fully replacing) a merchant's compliance-category tags. Admin-only.
+    ///
+    /// # Arguments
+    /// * `admin` — Must be the stored contract admin and authorize the call.
+    /// * `merchant` — Merchant whose tags are replaced.
+    /// * `tags` — Complete replacement list of tags; each must be in the
+    ///   global allowlist.
+    ///
+    /// # Errors
+    /// * [`Error::Forbidden`] — `admin` is not the stored admin.
+    /// * [`Error::InvalidInput`] — A tag is not in the allowlist or the list
+    ///   contains duplicates.
     pub fn set_merchant_tags(
         env: Env,
         admin: Address,
@@ -3076,8 +3378,13 @@ impl SubscriptionVault {
     /// charges to the merchant's subscriptions are blocked with `VacationActive`.
     ///
     /// # Arguments
+    /// - `merchant` — Merchant setting the vacation; must authorize the call.
     /// - `start_ts` — Ledger timestamp when vacation begins (must be >= now).
     /// - `end_ts`   — Ledger timestamp when vacation ends (must be > start_ts).
+    ///
+    /// # Errors
+    /// * [`Error::InvalidInput`] — `end_ts <= start_ts` or `start_ts` is in
+    ///   the past.
     pub fn set_merchant_vacation(
         env: Env,
         merchant: Address,
@@ -3088,22 +3395,49 @@ impl SubscriptionVault {
     }
 
     /// Clear the vacation window for the calling merchant. Idempotent.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant clearing the vacation; must authorize the call.
+    ///
+    /// # Errors
+    /// * [`Error::Forbidden`] — `merchant` did not authorize the call.
     pub fn clear_merchant_vacation(env: Env, merchant: Address) -> Result<(), Error> {
         merchant::clear_merchant_vacation(&env, merchant)
     }
 
     /// Get the current vacation window for a merchant, or `None` if not set
     /// or if the window has already expired.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to query.
     pub fn get_merchant_vacation(env: Env, merchant: Address) -> Option<MerchantVacation> {
         merchant::get_merchant_vacation(&env, &merchant)
     }
 
     /// Returns `true` if the merchant is currently within a vacation window.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to query.
+    /// * `now` — Ledger timestamp to compare against the vacation window.
     pub fn is_merchant_in_vacation(env: Env, merchant: Address, now: u64) -> bool {
         merchant::is_merchant_in_vacation(&env, &merchant, now)
     }
 
-    /// direct merchant refund to subscriber.
+    /// Direct merchant refund to a subscriber.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant issuing the refund; must authorize the call.
+    /// * `subscriber` — Recipient of the refund.
+    /// * `token` — Token to refund.
+    /// * `amount` — Amount to refund; must be positive and ≤ merchant balance.
+    ///
+    /// # Errors
+    /// * [`Error::InvalidAmount`] — `amount` is zero or negative.
+    /// * [`Error::InsufficientBalance`] — Merchant balance is insufficient.
     pub fn merchant_refund(
         env: Env,
         merchant: Address,
@@ -3115,7 +3449,12 @@ impl SubscriptionVault {
         merchant::merchant_refund(&env, merchant, subscriber, token, amount)
     }
 
-    /// Get reconciliation snapshot.
+    /// Get a per-token reconciliation snapshot for a merchant.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to reconcile.
     pub fn get_reconciliation_snapshot(
         env: Env,
         merchant: Address,
@@ -3123,7 +3462,12 @@ impl SubscriptionVault {
         merchant::get_reconciliation_snapshot(&env, &merchant)
     }
 
-    /// Get total earnings per token.
+    /// Get total earnings per token for a merchant.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to query.
     pub fn get_merchant_total_earnings(
         env: Env,
         merchant: Address,
@@ -3133,7 +3477,16 @@ impl SubscriptionVault {
 
     // ── Payout Schedule ────────────────────────────────────────────────────────
 
-    /// Configure merchant payout schedule.
+    /// Configure a merchant's payout schedule.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant configuring the schedule; must authorize.
+    /// * `cadence_seconds` — Minimum interval between payouts, in seconds.
+    /// * `min_payout` — Minimum balance required before a payout is flushed.
+    ///
+    /// # Errors
+    /// * [`Error::InvalidInput`] — `cadence_seconds` is zero or `min_payout`
+    ///   is negative.
     pub fn set_payout_schedule(
         env: Env,
         merchant: Address,
@@ -3143,14 +3496,30 @@ impl SubscriptionVault {
         merchant::do_set_payout_schedule(&env, merchant, cadence_seconds, min_payout)
     }
 
-    /// Flush merchant payouts.
+    /// Flush any due payouts for a merchant according to their payout schedule.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant whose payouts are flushed; must authorize.
+    ///
+    /// # Returns
+    /// The number of payouts flushed.
+    ///
+    /// # Errors
+    /// * [`Error::EmergencyStop`] — Emergency stop is active.
+    /// * [`Error::NotFound`] — Merchant config does not exist.
+    /// * [`Error::InsufficientBalance`] — Merchant balance is insufficient.
     pub fn flush_payouts(env: Env, merchant: Address) -> Result<u32, Error> {
         require_not_emergency_stop(&env)?;
         let _guard = crate::reentrancy::ReentrancyGuard::lock(&env, "flush_payouts")?;
         merchant::do_flush_payouts(&env, merchant, env.current_contract_address())
     }
 
-    /// Get payout schedule.
+    /// Get a merchant's payout schedule.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to query.
     pub fn get_payout_schedule(env: Env, merchant: Address) -> PayoutSchedule {
         merchant::get_payout_schedule(&env, &merchant)
     }
@@ -3208,11 +3577,22 @@ impl SubscriptionVault {
     }
 
     /// Get the current balance of a merchant sub-account.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant that owns the sub-account.
+    /// * `label` — Sub-account label.
     pub fn get_sub_account_balance(env: Env, merchant: Address, label: Symbol) -> i128 {
         merchant::get_sub_account_balance(&env, &merchant, &label)
     }
 
     /// Get the list of registered sub-account labels for a merchant.
+    ///
+    /// Read-only; no authorization required.
+    ///
+    /// # Arguments
+    /// * `merchant` — Merchant to query.
     pub fn get_sub_account_list(env: Env, merchant: Address) -> Vec<Symbol> {
         merchant::get_sub_account_list(&env, &merchant)
     }
@@ -3313,6 +3693,15 @@ impl SubscriptionVault {
 
     /// Set the global dispute response window in seconds. Admin only, with the
     /// standard per-key config cooldown. Governance proposals can also update it.
+    ///
+    /// # Arguments
+    /// * `admin` — Must be the stored contract admin and authorize the call.
+    /// * `window_secs` — New dispute response window, in seconds.
+    ///
+    /// # Errors
+    /// * [`Error::Forbidden`] — `admin` is not the stored admin.
+    /// * [`Error::InvalidInput`] — `window_secs` is out of range.
+    /// * [`Error::ConfigCooldown`] — The per-key cooldown has not elapsed.
     pub fn set_dispute_window_secs(
         env: Env,
         admin: Address,
@@ -3322,6 +3711,8 @@ impl SubscriptionVault {
     }
 
     /// Return the configured dispute response window in seconds.
+    ///
+    /// Read-only; no authorization required.
     pub fn get_dispute_window_secs(env: Env) -> u64 {
         admin::get_dispute_window_secs(&env)
     }
@@ -3938,6 +4329,10 @@ impl SubscriptionVault {
     }
 
     /// Emit oracle liveness event.
+    /// Emit an oracle liveness event reflecting the current oracle state.
+    ///
+    /// # Errors
+    /// * [`Error::NotFound`] — Oracle configuration is missing.
     pub fn emit_oracle_liveness(env: Env) -> Result<OracleLivenessEvent, Error> {
         oracle::emit_oracle_liveness(&env)
     }
