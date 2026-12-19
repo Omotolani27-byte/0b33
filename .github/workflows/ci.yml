@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -277,3 +280,88 @@ jobs:
         run: python3 scripts/check-license-policy.py
       - name: Run cargo deny
         run: cargo deny check
+
+  cargo-audit-weekly:
+    name: Weekly cargo audit
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry
+        uses: actions/cache@v4.2.2
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-audit-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-audit-
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Run cargo audit against workspace lockfile
+        run: cargo audit --file Cargo.lock
+
+  deploy-local-smoke:
+    name: Deploy local smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Cache cargo registry
+        uses: actions/cache@v4.2.2
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Start Soroban quickstart container
+        run: |
+          docker run -d --name soroban-quickstart \
+            -p 8000:8000 \
+            stellar/quickstart:latest \
+            --local --enable-soroban-rpc
+      - name: Wait for Soroban RPC to become ready
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf -X POST http://localhost:8000/soroban/rpc \
+              -H 'Content-Type: application/json' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' > /dev/null; then
+              echo "Soroban RPC is ready."
+              exit 0
+            fi
+            echo "Waiting for Soroban RPC... ($i/60)"
+            sleep 2
+          done
+          echo "Soroban RPC did not become ready in time."
+          docker logs soroban-quickstart || true
+          exit 1
+      - name: Run deploy_local.sh against quickstart
+        run: |
+          chmod +x ./scripts/deploy_local.sh
+          ./scripts/deploy_local.sh
+      - name: Tear down Soroban quickstart container
+        if: always()
+        run: docker rm -f soroban-quickstart || true
+
+  pre-commit-hook-check:
+    name: Pre-commit hook wiring check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: Ensure hook installer is executable
+        run: chmod +x ./scripts/install_git_hooks.sh
+      - name: Verify pre-commit hook wiring
+        run: ./scripts/install_git_hooks.sh --check
