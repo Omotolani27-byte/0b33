@@ -34,8 +34,32 @@ jobs:
         run: python scripts/generate_error_table.py --check
         working-directory: ${{ github.workspace }}
 
-  wasm-attestation-build:
-    if: github.event_name == 'push'
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache cargo registry
+        uses: actions/cache@v4.2.2
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-lint-
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  wasm-build:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -47,40 +71,34 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Build WASM
+      - name: Cache cargo registry
+        uses: actions/cache@v4.2.2
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-wasm-
+      - name: Build WASM target (deployment verification)
+        run: cargo build --target wasm32-unknown-unknown --all
+      - name: Build WASM release artifact
         run: cargo build -p subscription_vault --target wasm32-unknown-unknown --release
       - name: Upload WASM artifact
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v4.6.2
         with:
           name: subscription-vault-wasm
           path: target/wasm32-unknown-unknown/release/subscription_vault.wasm
           if-no-files-found: error
       - name: Attest WASM build
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@v2.3.0
         with:
           subject-path: target/wasm32-unknown-unknown/release/subscription_vault.wasm
-
-  wasm-build:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@v4.2.2
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - name: Build WASM
-        run: cargo build -p subscription_vault --target wasm32-unknown-unknown --release
-      - name: Upload WASM artifact
-        uses: actions/upload-artifact@v4.6.2
-        with:
-          name: subscription-vault-wasm
-          path: target/wasm32-unknown-unknown/release/subscription_vault.wasm
-          if-no-files-found: error
 
   unit-tests:
     runs-on: ubuntu-latest
@@ -115,48 +133,6 @@ jobs:
             echo "Snapshot files differ from the committed baseline."
             exit 1
           fi
-
-  wasm-build-all:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4.2.2
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - name: Cache cargo registry
-        uses: actions/cache@v4.2.2
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - name: Build WASM target (deployment verification)
-        run: cargo build --target wasm32-unknown-unknown --all
-
-  wasm-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4.2.2
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - name: Cache cargo registry
-        uses: actions/cache@v4.2.2
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - name: Build WASM target (deployment verification)
-        run: cargo build --target wasm32-unknown-unknown --all
 
   performance-budgets:
     runs-on: ubuntu-latest
