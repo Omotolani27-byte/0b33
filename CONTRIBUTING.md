@@ -90,3 +90,25 @@ This convention is enforced through:
 - Integration tests that verify event ordering
 
 When adding new code that emits events, always ensure events are emitted after all state mutations are complete.
+
+## Error Table Generator
+
+The error table in `docs/errors.md` is generated from the `Error` enum in `contracts/subscription_vault/src/types.rs` by `scripts/generate_error_table.py`. Do not edit `docs/errors.md` by hand.
+
+### When Adding or Changing an Error Variant
+
+If you add or change any `Error` variant in `contracts/subscription_vault/src/types.rs`, you must:
+
+1. Add the variant to the `REMEDIATION` map in `scripts/generate_error_table.py` (with its remediation guidance).
+2. Run the generator to regenerate the table:
+
+   ```bash
+   python scripts/generate_error_table.py
+   ```
+
+3. Commit the regenerated `docs/errors.md` alongside your code change.
+
+### CI Enforcement
+
+- CI runs `python scripts/generate_error_table.py --check` and fails if the table in `docs/errors.md` is stale or if any error variant is undocumented.
+- In write mode (without `--check`), the script exits non-zero when a variant is missing from the `REMEDIATION` map, so a forgotten entry is caught locally as well.
