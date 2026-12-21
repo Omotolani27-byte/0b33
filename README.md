@@ -137,6 +137,8 @@ cargo test
 
 From the repo root, this builds the workspace and runs the contract unit tests (including `subscription_vault` tests in `contracts/subscription_vault/src/test.rs`).
 
+> **Canonical test runner:** `cargo test` is the single supported way to run the test suite. There is no `run_test.sh` script in this repository — if you see one referenced elsewhere, it is stale. See [`scripts/README.md`](scripts/README.md) for the full index of helper scripts.
+
 ### 5. (Optional) Build contract WASM
 
 ```bash
@@ -190,7 +192,7 @@ SKIP_PRE_COMMIT=1 git commit        # env-var bypass, prints a warning to stderr
 | Task | Command |
 |------|--------|
 | Build workspace | `cargo build` |
-| Run tests | `cargo test` |
+| Run tests (canonical) | `cargo test` |
 | Build contract WASM | `soroban contract build` |
 | Install Git hooks | `./scripts/install_git_hooks.sh` |
 | Verify hook installation | `./scripts/install_git_hooks.sh --check` |
@@ -322,7 +324,7 @@ We expect all contributors and maintainers to be respectful and inclusive. By pa
 
 ## License
 
-See the [LICENSE](LICENSE) file in this repository (add one if not present). Contributions are accepted under the same license.
+This project is licensed under the **MIT License**. See the [LICENSE](LICENSE) file in this repository for the full text. Contributions are accepted under the same license.
 
 ## Handsoff notes
 
