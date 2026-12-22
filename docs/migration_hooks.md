@@ -3,6 +3,123 @@
 This document describes the migration-friendly hooks added to the contract to support
 future upgrades while preserving security and minimizing risk.
 
+## Contents
+
+- [Upgrade and migration runbook](#upgrade-and-migration-runbook)
+- [Schema version migration](#schema-version-migration)
+- [Rollback and downgrade](#rollback-and-downgrade)
+- [Export hooks](#export-hooks)
+- [Control and authorization](#control-and-authorization)
+- [Suggested migration flow](#suggested-migration-flow)
+- [Security and limitations](#security-and-limitations)
+
+## Upgrade and migration runbook
+
+### Soroban WASM upgrade mechanism
+
+Soroban contracts are upgraded **in place** by replacing the contract's WASM
+code. The contract ID, its instance storage, and its persistent storage are all
+preserved across the upgrade — no data is lost and no re-deployment or
+re-import is required. The upgrade is performed by invoking the Stellar Asset
+Contract's built-in `update_current_contract_wasm(new_wasm_hash)` entrypoint
+with the hash of a WASM blob that has already been uploaded to the ledger
+(`stellar contract upload` / `SorobanRpc.uploadContractWasm`).
+
+Because storage is preserved, an upgrade **does not** by itself migrate data.
+Any storage-layout change (new fields, renamed keys, new global flags) must be
+applied by the new binary's migration entrypoint after the WASM has been
+swapped. This is the contract's supported upgrade path and replaces any notion
+of "replacing the contract" (which would lose all storage).
+
+### Required ordering
+
+The order of operations is mandatory:
+
+1. **Export a pre-upgrade snapshot.** Call `export_contract_snapshot` and walk
+   `export_subscription_summaries` (see [Export hooks](#export-hooks)) and store
+   the results off-chain.
+2. **Upload the new WASM** and record its hash.
+3. **Upgrade the WASM** via `update_current_contract_wasm(new_wasm_hash)`.
+   Storage is untouched at this point; the stored `SchemaVersion` still reflects
+   the old layout.
+4. **Preview the migration** by calling `migrate(admin, dry_run = true)` and
+   reviewing the returned `SchemaMigrationSummary`.
+5. **Apply the migration** by calling `migrate(admin, dry_run = false)`. This
+   advances `SchemaVersion` and rewrites any records whose layout changed.
+6. **Apply one-time flag migrations** such as `init_kyc_required` (see below).
+7. **Re-export and diff** against the pre-upgrade snapshot to confirm only the
+   expected fields changed.
+
+Calling `migrate` **before** upgrading the WASM is a no-op (the old binary's
+`STORAGE_VERSION` already matches the stored version), and calling it **after**
+upgrading is required for the new layout to be readable. Never skip step 3 and
+attempt to run the new binary's migration against an un-upgraded contract, and
+never upgrade the WASM without subsequently running the migration.
+
+### Versioned `migrate(from_version)` entrypoint
+
+`migrate(admin, dry_run)` is the versioned migration entrypoint. It reads the
+on-chain `DataKey::SchemaVersion` and compares it to the binary's
+`STORAGE_VERSION`:
+
+- **Validation:** if `stored_version > STORAGE_VERSION`, the call fails with
+  `SchemaVersionMismatch` (9102) and writes nothing. This is the downgrade
+  guard.
+- **Idempotency:** if `stored_version == STORAGE_VERSION`, the call returns a
+  no-op summary and emits no event. It is always safe to re-run `migrate` after
+  a successful upgrade.
+- **Forward migration:** if `stored_version < STORAGE_VERSION`, the upgrade
+  ladder in `admin::do_migrate` is applied step by step. With `dry_run = true`
+  the planned summary is returned without writing storage or emitting events;
+  with `dry_run = false` the steps run, `SchemaVersion` is written **after** all
+  steps succeed, and `SchemaMigratedEvent` is emitted.
+- **Auth:** admin only (`admin.require_auth()` is checked before any state is
+  read).
+
+The `from_version` used for planning is always the stored `SchemaVersion`, so
+the same call is correct regardless of which version the deployment is
+currently on. Each ladder arm is self-contained and does not assume a prior arm
+ran in the same call.
+
+### One-time `init_kyc_required` step for existing deployments
+
+The `kyc_required` global flag was added after initial deployments. New
+deployments set it during `init`, but existing deployments have no such key in
+storage. After upgrading the WASM and running `migrate`, call the admin-only
+`init_kyc_required(admin, required)` entrypoint **once** to write the flag:
+
+- It is **idempotent**: if `DataKey::KycRequired` already exists, the call
+  returns the existing value without overwriting it, so it is safe to retry.
+- It is **admin-only** and emits an audit event recording the chosen value.
+- It performs no token transfers and does not touch subscription records.
+- Choose the value deliberately: setting `required = true` will cause
+  subscription creation and renewal paths to enforce KYC for all subsequent
+  operations. Review the exported snapshot before enabling it.
+
+This step is not part of the `migrate` ladder because the desired value is a
+policy decision that cannot be inferred from on-chain state.
+
+### Rollback considerations
+
+Soroban's `update_current_contract_wasm` can technically point back at an older
+WASM hash, but **rolling back the binary is not a supported recovery path** once
+a forward migration has rewritten storage. The old binary cannot deserialize
+the new layout and will panic on any call that reads a rewritten record. See
+[Rollback and downgrade](#rollback-and-downgrade) for the full rationale and the
+forward-hotfix recovery procedure. In short: never re-deploy the old WASM after
+`migrate` has run; deploy a patched binary at a higher version instead.
+
+### Golden-snapshot test coverage
+
+The upgrade path is guarded by the golden regression suite in
+`contracts/subscription_vault/tests/migration_goldens.rs` with fixtures under
+`contracts/subscription_vault/tests/snapshots/migration_goldens/*.scval.hex`.
+Run `cargo test migration_goldens` before and after any upgrade to confirm that
+exported snapshots are bit-for-bit deterministic and that only the expected
+fields changed. See
+[Golden fixtures as a rollback safety net](#golden-fixtures-as-a-rollback-safety-net)
+for the update workflow.
+
 ## Goals and scope
 
 - Provide **admin-only**, **read-only** export hooks for contract and subscription state.
@@ -16,22 +133,30 @@ cross-contract transfers.
 
 ### Overview
 
-The contract stores a `DataKey::SchemaVersion` key in instance storage. Its value
-must always equal the binary's `STORAGE_VERSION` constant (currently `2`).
+The contract stores a `DataKey::SchemaVersion` key in contract storage. Its value
+must match the binary's `STORAGE_VERSION` constant (currently `5`).
 
 - `init` writes `SchemaVersion = STORAGE_VERSION` on first call.
-- The `migrate(admin)` entrypoint compares the on-chain stored version against the
-  binary version and runs registered upgrade closures for the `(from, to)` pair.
+- `migrate(admin, dry_run)` compares the on-chain stored version against the
+  binary version and either previews or applies the required upgrade steps.
 
-### `migrate(admin)` entrypoint
+### `migrate(admin, dry_run)` entrypoint
 
 Implemented in `contracts/subscription_vault/src/lib.rs` (delegates to `admin::do_migrate`).
 
 | Stored version | Binary version | Result |
 |:---:|:---:|:---|
-| `stored > binary` | — | `Err(SchemaMigrationDowngrade)` — downgrade rejected |
-| `stored == binary` | — | `Ok(())` — idempotent no-op, no event emitted |
-| `stored < binary` | — | Runs upgrade ladder, writes new version, emits `SchemaMigratedEvent` |
+| `stored > binary` | — | `Err(SchemaVersionMismatch)` (9102) — downgrade rejected |
+| `stored == binary` | — | Returns a no-op summary; no event emitted |
+| `stored < binary`, `dry_run = true` | — | Returns a preview summary without changing storage or emitting an event |
+| `stored < binary`, `dry_run = false` | — | Applies the upgrade ladder, writes the new version, emits `SchemaMigratedEvent`, and returns the summary |
+
+The returned `SchemaMigrationSummary` reports `from_version`, `to_version`,
+the number of legacy config keys to move, the subscription rewrite counts for
+the v3-to-v4 and v4-to-v5 steps, whether this was a dry run, and whether the
+schema version would change. A preview still requires admin authorization.
+Run with `dry_run = true` first, review the summary, then call with
+`dry_run = false` to apply the same planned migration.
 
 **Auth:** Admin only. `admin.require_auth()` is called before any state is read.
 
@@ -57,15 +182,137 @@ Each arm must be self-contained and must not assume any prior arm ran in the sam
 
 ### Security properties
 
-- **Downgrade guard:** if the on-chain version is newer than the binary, the call is
-  rejected immediately with `SchemaMigrationDowngrade`, preventing accidental rollback
-  corruption.
+- **Downgrade guard:** if the on-chain version is newer than the binary,
+  `migrate()` returns `SchemaVersionMismatch` (9102); the legacy
+  `migrate_config_to_persistent()` path returns `SchemaMigrationDowngrade` (9101)
+  for stored versions above v3. Both prevent accidental rollback corruption.
 - **Idempotent:** calling `migrate` when already at the current version is a safe no-op.
 - **Admin-only:** non-admin callers are rejected with `Unauthorized`.
-- **No fund movement:** `migrate` only reads and writes the `SchemaVersion` instance key.
-  No token transfers, subscription mutations, or balance changes occur.
+- **No fund movement:** `migrate` may move legacy config keys and rewrite
+  subscription storage records, but performs no token transfers or balance
+  changes. With `dry_run = true`, it does not write storage or emit events.
 - **Audit trail:** every successful upgrade emits a `SchemaMigratedEvent` with the
   admin address, version pair, and ledger timestamp.
+
+## Rollback and downgrade
+
+### Rollback hooks are not supported
+
+The contract does not implement rollback hooks. Schema migrations are **forward-only**.
+This is a deliberate design decision, not an oversight.
+
+#### Rationale
+
+Soroban's `#[contracttype]` serialization is **positional**: each field in a struct maps to
+a fixed slot in the XDR encoding. A forward migration step (e.g. v3 → v4) rewrites every
+`DataKey::Sub(id)` record on-chain so that the new field layout deserializes correctly for
+the upgraded binary. There is no safe, general-purpose way to reverse that rewrite:
+
+- The old field layout is gone from the binary — the v3 deserializer no longer exists in the
+  v4 WASM.
+- Subscription records rewritten by the upgrade step cannot be decoded by the previous binary
+  without access to the old struct definition, which is not retained.
+- Re-deploying the old WASM and calling `migrate()` would immediately trigger
+  `SchemaVersionMismatch` (code `9102`) and be rejected without changing storage.
+
+Attempting a rollback by force (e.g. re-uploading old WASM without calling `migrate()`) would
+leave the stored `SchemaVersion` higher than the binary constant, causing every entrypoint that
+reads migrated storage keys to panic on deserialization.
+
+#### Downgrade errors
+
+Both migration entrypoints reject unsupported stored schemas before writing migration
+changes. `migrate()` returns `SchemaVersionMismatch` (code `9102`) when
+`stored_version > STORAGE_VERSION`. The legacy `migrate_config_to_persistent()` endpoint
+supports schemas through v3 and returns `SchemaMigrationDowngrade` (code `9101`) when the
+stored version is greater than 3:
+
+```rust
+// contracts/subscription_vault/src/admin.rs — do_migrate
+let stored_version = get_schema_version(env);
+if stored_version > binary_version {
+    return Err(Error::SchemaVersionMismatch);
+}
+```
+
+| Condition | Error | Meaning |
+|-----------|-------|---------|
+| `stored_version > STORAGE_VERSION` in `migrate()` | `SchemaVersionMismatch` (9102) | On-chain state is newer than the deployed binary. The call returns before migration writes or event emission. |
+| `stored_version > 3` in `migrate_config_to_persistent()` | `SchemaMigrationDowngrade` (9101) | The legacy config migration only supports schemas through v3 and rejects newer state. |
+
+#### Recovery after a downgrade rejection
+
+The stored schema version is intentionally **not reset** when a downgrade is rejected.
+It records the schema of the data already on-chain; resetting the marker would not undo
+any storage-layout changes and could make the deployed binary misinterpret that data.
+Repeatedly calling the same older binary's migration entrypoint will therefore return
+the same error. A rejected call does not emit `SchemaMigratedEvent`.
+
+To recover:
+
+1. Stop retrying with the older binary. Do not manually lower or delete
+   `DataKey::SchemaVersion`.
+2. Determine the stored schema version from the contract's on-chain storage and confirm
+   which schema layouts the candidate WASM can read. The `version()` endpoint and
+   `export_contract_snapshot.storage_version` report the binary's compile-time version,
+   not the stored version.
+3. Upgrade to a binary that supports the current on-chain schema and whose
+   `STORAGE_VERSION` is at least the stored version. If the versions match, no migration
+   is needed. If the binary is newer, call `migrate(admin, true)` to review the planned
+   forward migration, then call `migrate(admin, false)` to apply it.
+4. If no compatible binary is available, prepare and validate one that can read the
+   current storage layout before upgrading. If restoring old behavior is required, do so
+   with a compatible forward hotfix; do not redeploy an older binary or falsify the
+   schema marker.
+
+If the stored version is unexpectedly high, investigate the deployment and migration
+history before proceeding. See [`docs/errors.md`](errors.md) for the error table.
+
+### Hotfix strategy when a forward migration must be undone
+
+Because rollback is not available at the contract level, the recovery path after a bad
+migration is:
+
+1. **Do not re-deploy the old binary.** It cannot read the migrated storage layout and will
+   panic on any call that touches a rewritten record.
+
+2. **Deploy a new patched binary** at a version higher than the current on-chain version.
+   The patched binary must be able to read the current (migrated) storage layout.
+
+3. **If the migration step introduced a schema bug**, the patch binary should include a new
+   migration arm (e.g. `(4, _) => { fix_up_records(env); current = 5; }`) that corrects the
+   on-chain data in a forward step.
+
+4. **Use `export_contract_snapshot` and `export_subscription_summaries` before deploying a
+   new version** so that if the patch itself needs to be validated, the exported state can be
+   diffed against the post-patch state off-chain.
+
+5. **Activate the emergency stop** (`enable_emergency_stop(admin)`) before deploying a
+   hotfix binary to halt all financial writes while the patch is prepared. Export hooks remain
+   callable during an emergency stop (they are read-only and not gated by the circuit breaker).
+
+### Migration version history and irreversibility
+
+| Upgrade | What was rewritten | Reversible? |
+|---------|--------------------|-------------|
+| v0–v1 → v2 | No data rewrite; version counter bumped | No — v1 binary cannot read v2 instance storage layout |
+| v2 → v3 | `SchemaVersion` moved from instance storage to persistent storage; config keys migrated | No — v2 binary looks for config in instance storage; v3 stores it in persistent storage |
+| v3 → v4 | Every `DataKey::Sub(id)` record rewritten to add `expires_at_ledger: Option<u32>` | No — v3 binary's `Subscription` struct has no `expires_at_ledger` field; deserialization panics |
+| v4 → v5 | Every `DataKey::Sub(id)` record rewritten to add `sub_account_label: Option<Symbol>` | No — v4 binary's struct has no `sub_account_label` field; deserialization panics |
+| v5 → v6 | Adds the `kyc_required` global flag; existing deployments call `init_kyc_required(admin, required)` once after `migrate` | No — v5 binary does not know the `KycRequired` key and ignores it |
+
+### Golden fixtures as a rollback safety net
+
+Although schema rollback is unsupported, the golden regression test suite
+(`contracts/subscription_vault/tests/migration_goldens.rs`) provides bit-perfect snapshot
+comparison across version boundaries. Before any migration is deployed to production:
+
+- Run `cargo test -- --ignored update_goldens` to capture the pre-migration snapshot.
+- After migration, diff old and new golden fixtures to verify only the expected fields changed.
+- If the diff is unexpected, abort and prepare a hotfix binary rather than attempting to
+  redeploy the old one.
+
+---
 
 ## Export hooks
 
@@ -101,10 +348,15 @@ All export functions require **admin authentication** and are read-only.
 3. Off-chain tooling persists the exported summaries and validates:
    - counts and IDs are consistent
    - balances and statuses are as expected
-4. A new contract version is deployed and imported using a controlled, external
-   migration process (out of scope for this contract).
-5. Admin calls `migrate(admin)` on the new deployment to advance `SchemaVersion`
-   and confirm the upgrade ladder ran successfully.
+4. The new WASM is uploaded and the contract is upgraded in place with
+   `update_current_contract_wasm(new_wasm_hash)`. Storage is preserved; no
+   re-deployment or import is required.
+5. Admin previews with `migrate(admin, dry_run = true)`, reviews the returned
+   summary, then calls `migrate(admin, dry_run = false)` to advance
+   `SchemaVersion` and apply the upgrade ladder.
+6. For deployments predating the `kyc_required` flag, admin calls
+   `init_kyc_required(admin, required)` once to write the global flag.
+7. Admin re-exports the snapshot and diffs it against the pre-upgrade export.
 
 ## Security and limitations
 
@@ -112,8 +364,11 @@ All export functions require **admin authentication** and are read-only.
 - No funds can be moved via these hooks.
 - The contract does **not** include a generic import hook; imports are intentionally
   excluded to prevent misuse and to keep the surface area minimal.
-- Storage versioning is exposed as a constant (`STORAGE_VERSION = 2`) to support
+- Storage versioning is exposed as a constant (`STORAGE_VERSION = 5`) to support
   migration tooling decisions.
+- Upgrades use Soroban's in-place `update_current_contract_wasm`, which preserves
+  storage; data migration is performed by the versioned `migrate` entrypoint and
+  the one-time `init_kyc_required` step.
 
 ## Caveats
 
@@ -130,7 +385,7 @@ The following tests in `contracts/subscription_vault/src/test.rs` cover the
 |---|---|
 | `test_init_writes_schema_version` | `init` writes `SchemaVersion = 2` |
 | `test_migrate_same_version_is_noop_success` | Same-version call returns `Ok`, no event |
-| `test_migrate_downgrade_is_rejected` | Stored > binary → `SchemaMigrationDowngrade` |
+| `test_migrate_downgrade_is_rejected` | Stored > binary → `SchemaVersionMismatch` |
 | `test_migrate_non_admin_is_rejected` | Non-admin → `Unauthorized` |
 | `test_migrate_forward_upgrade_writes_version_and_emits_event` | v0 → v2: version written, event emitted |
 | `test_migrate_forward_from_version_1_to_2` | v1 → v2: succeeds |
@@ -138,6 +393,8 @@ The following tests in `contracts/subscription_vault/src/test.rs` cover the
 | `test_migrate_does_not_affect_subscriptions` | Subscription state unchanged after migration |
 | `test_migrate_event_fields_are_correct` | Event fields match admin, versions, timestamp |
 | `test_migrate_downgrade_does_not_emit_event` | Rejected downgrade emits no event |
+| `test_init_kyc_required_sets_flag_once` | `init_kyc_required` writes the flag and is idempotent on retry |
+| `test_init_kyc_required_requires_admin` | Non-admin callers are rejected |
 
 ## Migration golden regression test suite
 
@@ -153,8 +410,12 @@ Golden regression tests are located in:
 3. Off-chain tooling persists the exported summaries and validates:
    - counts and IDs are consistent
    - balances and statuses are as expected
-4. A new contract version is deployed and imported using a controlled, external
-   migration process (out of scope for this contract).
+4. The new WASM is uploaded and the contract is upgraded in place with
+   `update_current_contract_wasm(new_wasm_hash)`; storage is preserved.
+5. Admin previews with `migrate(admin, dry_run = true)`, then applies with
+   `migrate(admin, dry_run = false)`.
+6. For deployments predating the `kyc_required` flag, admin calls
+   `init_kyc_required(admin, required)` once.
 
 ### Integration with golden regression tests
 
@@ -172,7 +433,7 @@ The golden regression test suite provides automated validation of snapshot stabi
 - No funds can be moved via these hooks.
 - The contract does **not** include a generic import hook; imports are intentionally
   excluded to prevent misuse and to keep the surface area minimal.
-- Storage versioning is exposed as a constant (`STORAGE_VERSION = 2`) to support
+- Storage versioning is exposed as a constant (`STORAGE_VERSION = 5`) to support
   migration tooling decisions.
 
 ## Caveats
@@ -247,3 +508,5 @@ The test suite explicitly confirms:
 | Status fidelity | All 7 statuses preserved in export output |
 | Accounting fidelity | prepaid_balance + lifetime_charged match direct storage reads |
 | Emergency stop safe | Exports unblocked during emergency stop |
+| Upgrade preserves storage | `update_current_contract_wasm` keeps contract ID and storage; migration applied by `migrate` |
+| KYC flag migration | `init_kyc_required` is admin-only, idempotent, and audited |

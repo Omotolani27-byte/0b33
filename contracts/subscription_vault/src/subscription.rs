@@ -19,6 +19,7 @@
 //! | `bulk_pause_one` | `do_bulk_pause_subscriptions` → `bulk_precheck` | `require_admin_or_operator_auth` |
 //! | `bulk_cancel_one` | `do_bulk_cancel_subscriptions` → `bulk_precheck` | `require_admin_or_operator_auth` |
 //! | `bulk_deposit_one` | `do_bulk_deposit_funds` → `bulk_precheck` | `require_admin_or_operator_auth` |
+//! | `do_update_subscription_interval` | itself | subscriber + merchant auth and identity |
 //! | `bulk_precheck` | `do_bulk_*` entrypoints | `require_admin_or_operator_auth` (self-owned) |
 //!
 //! `bulk_precheck` is the only private helper that performs auth; it is called
@@ -62,11 +63,12 @@
 //! concurrency or subscriber credit limits.
 
 use crate::queries::get_subscription;
-use crate::safe_math::{safe_add, safe_add_balance, safe_sub};
+use crate::safe_math::{safe_add, safe_add_balance, safe_sub, safe_sub_balance};
 use crate::state_machine::transition_to;
 use crate::statements::append_statement;
 use crate::types::{
-    BillingChargeKind, DataKey, EmergencyWithdrawIntent, Error, FundsDepositedEvent,
+    BillingChargeKind, CancellationEscrow, CancellationEscrowOpenedEvent,
+    CancellationEscrowReleasedEvent, DataKey, EmergencyWithdrawIntent, Error, FundsDepositedEvent,
     GlobalCapDefaultUpdatedEvent, LifetimeCapReachedEvent, LifetimeCapUpdatedEvent,
     MerchantCapDefaultUpdatedEvent, PartialRefundEvent, PlanMaxActiveUpdatedEvent, PlanTemplate,
     PlanTemplateUpdatedEvent, SubscriberEmergencyWithdrawEvent, SubscriberWithdrawalEvent,
@@ -74,9 +76,9 @@ use crate::types::{
     SubscriptionCancelledEvent, SubscriptionCreatedEvent, SubscriptionMigratedEvent,
     SubscriptionRecoveryReadyEvent, SubscriptionStatus, UsageLimits, UsageLimitsConfiguredEvent,
     TOPIC_CAP_REACH, TOPIC_CHARGED, TOPIC_CREATED, TOPIC_DEPOSITED, TOPIC_ONE_OFF_CHARGED,
-    BATCH_MAX_SIZE, SUB_TTL_EXTEND_TO, SUB_TTL_THRESHOLD,
+    BATCH_MAX_SIZE, SUB_TTL_EXTEND_TO, SUB_TTL_THRESHOLD, CANCELLATION_ESCROW_WINDOW_SECS,
 };
-use soroban_sdk::{Address, Env, Symbol, Vec};
+use soroban_sdk::{Address, Env, Symbol, TryFromVal, Val, Vec};
 
 const MIN_SUBSCRIPTION_INTERVAL_SECONDS: u64 = 60;
 /// Hard upper bound on billing interval: 365 days (31 536 000 s).
@@ -91,14 +93,16 @@ const DEFAULT_CREATE_CAP: u32 = 50;
 
 /// Validates that `interval_seconds` is within the allowed `[MIN, MAX]` range.
 ///
-/// Returns `Err(Error::InvalidInput)` when the value is below the minimum (60 s)
-/// or above the maximum (365 days).  Zero is implicitly rejected because
-/// `MIN_SUBSCRIPTION_INTERVAL_SECONDS` is non-zero.
+/// Returns `Err(Error::InvalidInput)` when:
+/// - `interval_seconds == 0` — explicitly rejected via
+///   [`crate::validation::reject_zero_interval`] (code 3002).
+/// - The value is below the minimum (60 s) or above the maximum (365 days).
 ///
 /// This is the single authoritative validation gate: every code path that
 /// persists an interval (subscription creation, plan-template creation) must
 /// call this function rather than performing ad-hoc comparisons.
 pub fn validate_interval(interval_seconds: u64) -> Result<(), Error> {
+    crate::validation::reject_zero_interval(interval_seconds)?;
     if interval_seconds < MIN_SUBSCRIPTION_INTERVAL_SECONDS
         || interval_seconds > MAX_SUBSCRIPTION_INTERVAL_SECONDS
     {
@@ -185,11 +189,113 @@ pub(crate) fn extend_subscription_ttl(env: &Env, key: &DataKey) {
     maybe_extend_ttl(env, key, SUB_TTL_THRESHOLD, SUB_TTL_EXTEND_TO);
 }
 
+pub(crate) fn cancellation_escrow_window_secs(env: &Env) -> u64 {
+    CANCELLATION_ESCROW_WINDOW_SECS.max(crate::admin::get_dispute_window_secs(env))
+}
+
+/// Reads a `Subscription` from persistent storage without panicking on
+/// deserialization failure (for example, after an incomplete schema migration).
+///
+/// The raw `Val` is loaded first so `Persistent::get` cannot trap on a type
+/// conversion mismatch; `Subscription::try_from_val` then converts it
+/// explicitly, mapping both missing entries and malformed payloads to
+/// `Error::NotFound`.
+pub(crate) fn try_get_subscription(env: &Env, subscription_id: u32) -> Result<Subscription, Error> {
+    let key = DataKey::Sub(subscription_id);
+    let raw: Val = env.storage().persistent().get(&key).ok_or(Error::NotFound)?;
+    extend_subscription_ttl(env, &key);
+    let sub = Subscription::try_from_val(env, &raw).map_err(|_| Error::NotFound)?;
+    Ok(sub)
+}
+
+/// Normalizes a subscription record read from storage so that fields added
+/// after the initial schema (such as `consecutive_failed_charges`) are always
+/// in a consistent state, even for records written before the migration.
+///
+/// Pre-migration records decode with the field defaulting to `0`; this helper
+/// makes that guarantee explicit at every read boundary.
+pub(crate) fn normalize_subscription(mut sub: Subscription) -> Subscription {
+    if sub.consecutive_failed_charges < 0 {
+        sub.consecutive_failed_charges = 0;
+    }
+    sub
+}
+
+/// Convenience wrapper over [`try_get_subscription`] for scan/list callers that
+/// skip missing or undecodable subscription records.
+pub(crate) fn read_subscription(env: &Env, subscription_id: u32) -> Option<Subscription> {
+    try_get_subscription(env, subscription_id).ok()
+}
+
 pub(crate) fn write_subscription(env: &Env, subscription_id: u32, sub: &Subscription) {
     env.storage()
         .persistent()
         .set(&DataKey::Sub(subscription_id), sub);
     extend_subscription_ttl(env, &DataKey::Sub(subscription_id));
+}
+
+/// Returns `true` if the `SubscriptionExpired` event has already been emitted
+/// for `subscription_id`.
+fn has_emitted_expired_event(env: &Env, subscription_id: u32) -> bool {
+    env.storage()
+        .persistent()
+        .get::<_, bool>(&DataKey::ExpiredEventEmitted(subscription_id))
+        .unwrap_or(false)
+}
+
+/// Marks the `SubscriptionExpired` event as emitted for `subscription_id`.
+fn mark_expired_event_emitted(env: &Env, subscription_id: u32) {
+    let key = DataKey::ExpiredEventEmitted(subscription_id);
+    env.storage().persistent().set(&key, &true);
+    extend_subscription_ttl(env, &key);
+}
+
+/// Shared expiration handler for every lifecycle entrypoint.
+///
+/// Transitions `sub` to `Expired` if it is not already in that state, persists
+/// the change, and publishes [`SubscriptionExpiredEvent`] **only the first
+/// time** an expired subscription is touched. Subsequent touches are silent so
+/// off-chain indexers observe exactly one expiration event per subscription.
+///
+/// Returns `true` when the subscription is expired (callers should then return
+/// `Err(Error::SubscriptionExpired)`), `false` otherwise.
+pub(crate) fn emit_subscription_expired_once(
+    env: &Env,
+    subscription_id: u32,
+    sub: &mut Subscription,
+) -> bool {
+    let now = env.ledger().timestamp();
+    if !sub.is_expired(now, env.ledger().sequence()) {
+        return false;
+    }
+
+    let mut changed = false;
+    if sub.status != SubscriptionStatus::Expired {
+        if transition_to(&mut sub.status, SubscriptionStatus::Expired).is_ok() {
+            changed = true;
+        }
+    }
+
+    if !has_emitted_expired_event(env, subscription_id) {
+        if changed {
+            write_subscription(env, subscription_id, sub);
+        }
+        mark_expired_event_emitted(env, subscription_id);
+        env.events().publish(
+            (Symbol::new(env, "subscription_expired"), subscription_id),
+            crate::types::SubscriptionExpiredEvent {
+                subscription_id,
+                timestamp: now,
+                batch_nonce: crate::admin::current_batch_nonce(env),
+                schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                contract_id: env.current_contract_address(),
+            },
+        );
+    } else if changed {
+        write_subscription(env, subscription_id, sub);
+    }
+
+    true
 }
 
 fn write_emergency_withdraw_intent(
@@ -261,11 +367,7 @@ fn count_active_subscriptions_for_plan(
             continue;
         }
 
-        if let Some(sub) = env
-            .storage()
-            .persistent()
-            .get::<_, Subscription>(&DataKey::Sub(id))
-        {
+        if let Some(sub) = read_subscription(env, id) {
             if &sub.subscriber == subscriber && sub.status == SubscriptionStatus::Active {
                 count = count.saturating_add(1);
             }
@@ -280,6 +382,14 @@ fn enforce_plan_concurrency_limit(
     subscriber: &Address,
     plan_template_id: u32,
 ) -> Result<(), Error> {
+    // Ledger-level concurrency note: this check counts currently active
+    // subscriptions from ledger state. Stellar does not serialize unrelated
+    // transactions in the same ledger, so a narrowly simultaneous pair of
+    // creates can observe the same pre-create count. This implementation
+    // currently accepts that read/check race as its trade-off; a future
+    // reservation mechanism would need an atomic, shared plan slot counter
+    // that is incremented before creation and released on cancellation,
+    // failure, or subscription migration.
     let max_active = get_plan_max_active(env, plan_template_id);
     // Zero means "no limit" for this plan.
     if max_active == 0 {
@@ -299,9 +409,19 @@ fn credit_limit_key(subscriber: &Address, token: &Address) -> DataKey {
 }
 
 fn get_subscriber_credit_limit_internal(env: &Env, subscriber: &Address, token: &Address) -> i128 {
+    let now = env.ledger().timestamp();
     env.storage()
         .instance()
-        .get(&credit_limit_key(subscriber, token))
+        .get::<_, crate::types::CreditLimitRecord>(&credit_limit_key(subscriber, token))
+        .map(|rec| {
+            // Treat an expired grant as if no limit were set.
+            if let Some(expires_at) = rec.expires_at {
+                if now >= expires_at {
+                    return 0;
+                }
+            }
+            rec.limit
+        })
         .unwrap_or(0)
 }
 
@@ -337,11 +457,7 @@ fn compute_subscriber_exposure(
 
     let mut exposure: i128 = 0;
     for id in 0..next_id {
-        if let Some(sub) = env
-            .storage()
-            .persistent()
-            .get::<_, Subscription>(&DataKey::Sub(id))
-        {
+        if let Some(sub) = read_subscription(env, id) {
             if &sub.subscriber != subscriber || &sub.token != token {
                 continue;
             }
@@ -457,6 +573,46 @@ fn emit_rate_limit_tripped(env: &Env, subscriber: &Address) {
     env.events().publish(topics, event_data);
 }
 
+/// Enforce the per-subscriber subscription creation rate limit.
+///
+/// A subscriber may create at most `SubscriberCreateCap` subscriptions within
+/// any rolling 24-hour window (default: [`DEFAULT_CREATE_CAP`] = 50). The cap
+/// is stored under [`DataKey::SubscriberCreateCap`] and can be adjusted by
+/// the admin via `set_subscriber_create_cap`. Setting it to `0` blocks all
+/// creation attempts entirely (useful for emergency lockdowns).
+///
+/// # Scope and accepted limitation — sybil bypass (issue #449)
+///
+/// This limit is **per subscriber address**. An attacker who controls multiple
+/// wallets can circumvent it by distributing creation calls across addresses.
+/// This is a known, accepted limitation. A global counter is not a sound
+/// alternative for the following reasons:
+///
+/// - **Write contention**: a single instance-storage counter incremented on
+///   every `create_subscription` call becomes a hot-write bottleneck on
+///   Soroban, where every mutation requires a ledger entry read-modify-write.
+///   At meaningful throughput this would throttle legitimate users.
+///
+/// - **Marginal security gain**: every subscription creation already requires
+///   the subscriber to pay (a) Stellar network fees and (b) `min_topup` in the
+///   settlement token before the subscription is usable. A sybil attacker
+///   creating many subscriptions to inflate storage rather than to charge them
+///   still pays `min_topup × n` in real tokens. The economic cost bounds the
+///   practical attack surface without a global counter.
+///
+/// - **Hard global cap already exists**: `MAX_SUBSCRIPTION_ID` (u32::MAX) is
+///   the absolute ceiling on total subscriptions ever created. The contract
+///   will reject new subscriptions once that is reached.
+///
+/// **Recommended operator response** if sybil creation spam is observed:
+/// 1. Raise `min_topup` to increase the economic cost per subscription.
+/// 2. Enable merchant whitelist mode to gate which merchants can receive
+///    subscriptions, limiting the attack surface to approved counterparties.
+/// 3. Use the blocklist to remove known spam addresses after the fact.
+/// 4. Lower `SubscriberCreateCap` to reduce per-address throughput.
+///
+/// A future upgrade may introduce a global ledger-entry-based counter once
+/// Soroban provides cheaper read-only hints for hot contention paths.
 fn enforce_creation_rate_limit(env: &Env, subscriber: &Address) -> Result<(), Error> {
     if let Ok(admin) = crate::admin::do_get_admin(env) {
         if subscriber == &admin {
@@ -516,7 +672,9 @@ pub fn do_create_subscription(
     expires_at: Option<u64>,
     expires_at_ledger: Option<u32>,
     sub_account_label: Option<Symbol>,
+    proration_enabled: bool,
 ) -> Result<u32, Error> {
+    crate::validation::validate_subscription_amount_for_create(amount, usage_enabled)?;
     let token = crate::admin::get_token(env)?;
 
     // Enforce subscriber-level credit limit for this token before creating a new
@@ -534,6 +692,7 @@ pub fn do_create_subscription(
         expires_at,
         expires_at_ledger,
         sub_account_label,
+        proration_enabled,
     )
 }
 
@@ -550,8 +709,10 @@ pub fn do_create_subscription_with_token(
     expires_at: Option<u64>,
     expires_at_ledger: Option<u32>,
     sub_account_label: Option<Symbol>,
+    proration_enabled: bool,
 ) -> Result<u32, Error> {
     subscriber.require_auth();
+    crate::validation::validate_subscription_amount_for_create(amount, usage_enabled)?;
 
     crate::blocklist::require_not_blocklisted(env, &subscriber)?;
     crate::blocklist::require_not_blocklisted(env, &merchant)?;
@@ -590,13 +751,6 @@ pub fn do_create_subscription_with_token(
         return Err(Error::MaxConcurrentSubscriptionsReached);
     }
 
-    if amount < 0 {
-        return Err(Error::InvalidAmount);
-    }
-    if amount == 0 {
-        return Err(Error::InvalidAmount);
-    }
-
     validate_interval(interval_seconds)?;
 
     // Reject expiration timestamps that are at or before the current ledger time.
@@ -624,10 +778,12 @@ pub fn do_create_subscription_with_token(
     let resolved_cap = resolve_cap(env, &merchant, lifetime_cap);
 
     if let Some(cap) = resolved_cap {
-        if cap <= 0 {
+        let cap_i128: i128 = cap as i128;
+        let amount_i128: i128 = amount as i128;
+        if cap_i128 <= 0 {
             return Err(Error::InvalidAmount);
         }
-        if cap < amount {
+        if cap_i128 < amount_i128 {
             return Err(Error::InvalidInput);
         }
     }
@@ -636,6 +792,7 @@ pub fn do_create_subscription_with_token(
     enforce_credit_limit_for_delta(env, &subscriber, &token, amount)?;
 
     let sub = Subscription {
+        schema_version: crate::types::SUBSCRIPTION_SCHEMA_VERSION,
         subscriber: subscriber.clone(),
         merchant: merchant.clone(),
         token: token.clone(),
@@ -651,12 +808,25 @@ pub fn do_create_subscription_with_token(
         expires_at,
         grace_start_timestamp: None,
         cancel_at: None,
+        auto_renew: true,
+        auto_renew_disabled_at: None,
         expires_at_ledger,
         sub_account_label,
+        proration_enabled,
+        auto_pause_threshold: 0u32,
     };
 
     // Allocate ID with overflow / limit guard.
     let id: u32 = crate::admin::read_config(env, &DataKey::NextId).unwrap_or(0);
+
+    // Enforce the global total-subscriptions ceiling before allocating an ID.
+    // Bounding the number of allocated IDs prevents unbounded growth of the
+    // contract's persistent storage footprint (see `MAX_TOTAL_SUBSCRIPTIONS`).
+    // This hard cap takes precedence over the per-subscription usage-limits
+    // precheck below, which is moot once no further ID can be allocated.
+    if id >= crate::MAX_TOTAL_SUBSCRIPTIONS {
+        return Err(Error::SubscriptionLimitReached);
+    }
 
     if usage_enabled {
         let limits_key = DataKey::UsageLimits(id);
@@ -668,9 +838,6 @@ pub fn do_create_subscription_with_token(
             return Err(Error::UsageLimitsRequired);
         }
     }
-    if id == crate::MAX_SUBSCRIPTION_ID {
-        return Err(Error::SubscriptionLimitReached);
-    }
     let next_id = id.checked_add(1).ok_or(Error::SubscriptionLimitReached)?;
 
     crate::admin::write_config(env, &DataKey::NextId, &next_id);
@@ -678,14 +845,9 @@ pub fn do_create_subscription_with_token(
     increment_subscriber_active_count(env, &subscriber);
 
     // Maintain merchant -> subscription-ID index
-    let merchant_key = DataKey::MerchantSubs(merchant.clone());
-    let mut ids: Vec<u32> = env
-        .storage()
-        .instance()
-        .get(&merchant_key)
-        .unwrap_or(Vec::new(env));
+    let mut ids = crate::merchant::get_merchant_subscription_ids(env, &merchant);
     ids.push_back(id);
-    env.storage().instance().set(&merchant_key, &ids);
+    crate::merchant::set_merchant_subscription_ids(env, &merchant, &ids);
 
     // Maintain token -> subscription-ID index
     let token_key = DataKey::TokenSubs(token.clone());
@@ -696,6 +858,16 @@ pub fn do_create_subscription_with_token(
         .unwrap_or(Vec::new(env));
     token_ids.push_back(id);
     env.storage().instance().set(&token_key, &token_ids);
+
+    // Maintain subscriber -> subscription-ID index
+    let subscriber_key = DataKey::SubscriberSubs(subscriber.clone());
+    let mut subscriber_ids: Vec<u32> = env
+        .storage()
+        .instance()
+        .get(&subscriber_key)
+        .unwrap_or(Vec::new(env));
+    subscriber_ids.push_back(id);
+    env.storage().instance().set(&subscriber_key, &subscriber_ids);
 
     env.events().publish(
         (Symbol::new(env, "subscription_created"), id),
@@ -761,14 +933,26 @@ pub fn do_deposit_funds(
     env: &Env,
     subscription_id: u32,
     amount: i128,
-    idem_key: Option<soroban_sdk::BytesN<32>>,
+    nonce: Option<u64>,
 ) -> Result<(), Error> {
     let mut sub = get_subscription(env, subscription_id)?;
     let subscriber = sub.subscriber.clone();
     subscriber.require_auth();
     crate::blocklist::require_not_blocklisted(env, &subscriber)?;
 
+    // Check and advance nonce BEFORE any state mutations (replay protection)
+    if let Some(nonce_val) = nonce {
+        crate::nonce::check_and_advance(env, &subscriber, crate::nonce::DOMAIN_DEPOSIT_FUNDS, nonce_val)?;
+    }
+
     // CHECKS: Validate all preconditions before any state mutations
+    if sub.status == SubscriptionStatus::Cancelled {
+        return Err(Error::InvalidStatusTransition);
+    }
+    if sub.status == SubscriptionStatus::Expired {
+        return Err(Error::SubscriptionExpired);
+    }
+
     let min_topup: i128 = crate::admin::get_min_topup(env)?;
     if amount < 0 {
         return Err(Error::InvalidAmount);
@@ -801,24 +985,13 @@ pub fn do_deposit_funds(
                 crate::types::SubscriptionExpiredEvent {
                     subscription_id,
                     timestamp: now,
+                    batch_nonce: crate::admin::current_batch_nonce(env),
                     schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                    contract_id: env.current_contract_address(),
                 },
             );
         }
         return Err(Error::SubscriptionExpired);
-    }
-
-    // Idempotent return: same idempotency key already processed
-    if let Some(ref k) = idem_key {
-        let hashed = crate::idempotency::hash_idem_key(
-            env,
-            crate::nonce::DOMAIN_DEPOSIT_FUNDS,
-            subscription_id,
-            k,
-        );
-        if crate::idempotency::check_key(env, subscription_id, &hashed) {
-            return Ok(());
-        }
     }
 
     let token_addr = sub.token.clone();
@@ -854,17 +1027,19 @@ pub fn do_deposit_funds(
             new_balance: sub.prepaid_balance,
             timestamp: env.ledger().timestamp(),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
+    // Emit an informational recovery_ready event when the balance is now
+    // sufficient to cover the next charge. This is an off-chain signal only —
+    // the contract does NOT auto-transition to Active on deposit. The
+    // subscriber must explicitly call `resume_subscription` to re-activate.
+    // See docs/subscription_lifecycle.md invariant #5.
     if (sub.status == SubscriptionStatus::InsufficientBalance
         || sub.status == SubscriptionStatus::GracePeriod)
         && sub.prepaid_balance >= sub.amount
     {
-        sub.status = SubscriptionStatus::Active;
-        sub.grace_start_timestamp = None;
-        write_subscription(env, subscription_id, &sub);
-
         env.events().publish(
             (Symbol::new(env, "recovery_ready"), subscription_id),
             SubscriptionRecoveryReadyEvent {
@@ -876,30 +1051,6 @@ pub fn do_deposit_funds(
                 schema_version: crate::types::EVENT_SCHEMA_VERSION,
             },
         );
-
-        env.events().publish(
-            (Symbol::new(env, "sub_resumed"), subscription_id),
-            crate::types::SubscriptionResumedEvent {
-                subscription_id,
-                subscriber: sub.subscriber.clone(),
-                merchant: sub.merchant.clone(),
-                authorizer: sub.subscriber.clone(),
-                previous_status: SubscriptionStatus::Paused,
-                timestamp: env.ledger().timestamp(),
-                schema_version: crate::types::EVENT_SCHEMA_VERSION,
-            },
-        );
-    }
-
-    // Record idempotency key after successful deposit
-    if let Some(k) = idem_key {
-        let hashed = crate::idempotency::hash_idem_key(
-            env,
-            crate::nonce::DOMAIN_DEPOSIT_FUNDS,
-            subscription_id,
-            &k,
-        );
-        crate::idempotency::push_key(env, subscription_id, &hashed);
     }
 
     Ok(())
@@ -962,10 +1113,7 @@ pub fn do_grace_buyout(
         .checked_add(amount)
         .ok_or(Error::Overflow)?;
 
-    let new_balance = sub
-        .prepaid_balance
-        .checked_sub(charge_amount)
-        .ok_or(Error::InsufficientBalance)?;
+    let new_balance = safe_sub_balance(sub.prepaid_balance, charge_amount)?;
     sub.prepaid_balance = new_balance;
 
     let now = env.ledger().timestamp();
@@ -999,6 +1147,7 @@ pub fn do_grace_buyout(
         subscription_id,
         charge_amount,
         sub.merchant.clone(),
+        sub.token.clone(),
         BillingChargeKind::Interval,
         now.saturating_sub(sub.interval_seconds),
         now,
@@ -1028,7 +1177,7 @@ pub fn do_grace_buyout(
             subscriber: sub.subscriber.clone(),
             merchant: sub.merchant.clone(),
             token: sub.token.clone(),
-            amount: charge_amount,
+            amount: merchant_credit,
             lifetime_charged: sub.lifetime_charged,
             timestamp: now,
             period_start: now.saturating_sub(sub.interval_seconds),
@@ -1041,6 +1190,7 @@ pub fn do_grace_buyout(
                 let salt_input = soroban_sdk::Bytes::from_slice(env, &salt_buf);
                 env.crypto().sha256(&salt_input).into()
             },
+            batch_nonce: crate::admin::current_batch_nonce(env),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
         },
     );
@@ -1056,6 +1206,7 @@ pub fn do_grace_buyout(
             previous_status: SubscriptionStatus::GracePeriod,
             timestamp: now,
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -1063,11 +1214,11 @@ pub fn do_grace_buyout(
     if let Some(k) = idem_key {
         let hashed = crate::idempotency::hash_idem_key(
             env,
-            crate::nonce::DOMAIN_CHARGE_INTERVAL,
+            crate::nonce::DOMAIN_CHARGE_INTERVAL.as_u32(),
             subscription_id,
             &k,
         );
-        crate::idempotency::push_key(env, subscription_id, &hashed);
+        crate::idempotency::push_key(env, subscription_id, &hashed, now)?;
     }
 
     Ok((charge_amount, premium))
@@ -1080,9 +1231,24 @@ pub fn do_cancel_subscription(
 ) -> Result<(), Error> {
     authorizer.require_auth();
 
-    let sub = get_subscription(env, subscription_id)?;
+    let mut sub = get_subscription(env, subscription_id)?;
 
+    // Expiration guard
     if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
+        if sub.status != SubscriptionStatus::Expired {
+            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
+            write_subscription(env, subscription_id, &sub);
+            env.events().publish(
+                (Symbol::new(env, "subscription_expired"), subscription_id),
+                crate::types::SubscriptionExpiredEvent {
+                    subscription_id,
+                    timestamp: env.ledger().timestamp(),
+                    batch_nonce: crate::admin::current_batch_nonce(env),
+                    schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                    contract_id: env.current_contract_address(),
+                },
+            );
+        }
         return Err(Error::SubscriptionExpired);
     }
 
@@ -1090,12 +1256,32 @@ pub fn do_cancel_subscription(
         return Err(Error::Forbidden);
     }
 
-    // Reject double-cancellation of an already Cancelled subscription.
+    // Blocklisted subscribers may not use cancellation as an escape hatch;
+    // merchants retain the ability to cancel their own subscriptions.
+    if authorizer == sub.subscriber {
+        crate::blocklist::require_not_blocklisted(env, &sub.subscriber)?;
+    }
+
+    // Idempotent: a subscription that is already `Cancelled` is left untouched —
+    // no re-transition, no second escrow, and no duplicate event. This mirrors
+    // the already-`Paused` short-circuit in `do_pause_subscription` and matches
+    // the documented contract (docs/cancellation.md, docs/subscription_lifecycle.md).
     if sub.status == SubscriptionStatus::Cancelled {
-        return Err(Error::InvalidStatusTransition);
+        return Ok(());
     }
 
     apply_cancellation(env, subscription_id, sub, authorizer)
+}
+
+/// Returns the full prepaid balance for the legacy no-fee calculation.
+pub fn compute_cancel_refund(prepaid_balance: i128) -> i128 {
+    compute_cancel_refund_after_fee(prepaid_balance, 0)
+}
+
+/// Returns the cancellation refund after deducting the fee already earned
+/// during the current billing interval.
+pub fn compute_cancel_refund_after_fee(prepaid_balance: i128, earned_fee: i128) -> i128 {
+    prepaid_balance.saturating_sub(earned_fee.max(0)).max(0)
 }
 
 /// Mutation tail shared by single ([`do_cancel_subscription`]) and bulk
@@ -1103,22 +1289,24 @@ pub fn do_cancel_subscription(
 ///
 /// The caller is responsible for **all** authorization and for verifying that
 /// `sub` is neither expired nor already `Cancelled`. This helper transitions to
-/// `Cancelled`, refunds any remaining prepaid balance to the subscriber using
-/// the Checks-Effects-Interactions order, removes the id from the merchant,
-/// token, and subscriber indexes, and emits [`SubscriptionCancelledEvent`].
+/// `Cancelled`, places any remaining prepaid balance into a time-locked
+/// cancellation escrow using the Checks-Effects-Interactions order, removes the
+/// id from the merchant, token, and subscriber indexes, and emits
+/// [`SubscriptionCancelledEvent`].
 ///
 /// `authorizer` is recorded verbatim in the emitted event (the admin/operator on
 /// the bulk path, or the subscriber/merchant on the single path).
-/// Returns the token amount to place into cancellation escrow for a subscription
-/// with the given `prepaid_balance`.
 ///
-/// The refund is exactly the full prepaid balance — no fee, no deduction. Extracted
-/// as a pure function so the kani harness can prove the bound without Soroban host
-/// dependencies.
-pub fn compute_cancel_refund(prepaid_balance: i128) -> i128 {
-    prepaid_balance
-}
-
+/// # Atomicity (#604)
+///
+/// The `Cancelled` status write ([`write_subscription`]) and the
+/// `DataKey::CancellationEscrow` write both execute inside this **single Soroban
+/// contract invocation**. Soroban commits every storage write of one invocation
+/// as a single atomic transaction: either both take effect or the entire
+/// invocation reverts. There is no interleaving point between them — no
+/// observation, TTL eviction, or re-entrant call can occur mid-invocation — so
+/// the escrow record can never be silently dropped while the subscription is
+/// marked `Cancelled`. See `docs/cancellation.md`.
 fn apply_cancellation(
     env: &Env,
     subscription_id: u32,
@@ -1130,28 +1318,56 @@ fn apply_cancellation(
     // counter was either already decremented (at pause time) or never
     // incremented for that state to begin with.
     let was_active = sub.status == SubscriptionStatus::Active;
+    let now = env.ledger().timestamp();
+    let original_prepaid_balance = sub.prepaid_balance;
+    let earned_fee = crate::charge_core::collect_unbilled_interval_fee(
+        env,
+        subscription_id,
+        &sub,
+        now,
+    )?;
+    let refund_amount = compute_cancel_refund_after_fee(sub.prepaid_balance, earned_fee);
+    assert_eq!(
+        refund_amount + earned_fee,
+        original_prepaid_balance,
+        "cancellation refund plus earned fee must equal prepaid_balance"
+    );
+
     transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
     if was_active {
         decrement_subscriber_active_count(env, &sub.subscriber);
     }
-    let refund_amount = compute_cancel_refund(sub.prepaid_balance);
 
-    // EFFECTS: zero balance before escrow (CEI pattern).
+    // EFFECTS (CEI pattern): zero the prepaid balance and persist state before
+    // any external interaction so a re-entrant call sees a zeroed balance.
+    // Cancellation (manual or auto) is terminal, so the consecutive-failure
+    // counter is reset to keep the persisted record consistent.
     sub.prepaid_balance = 0;
-    let token_addr = sub.token.clone();
+    sub.consecutive_failed_charges = 0;
     write_subscription(env, subscription_id, &sub);
 
-    // Instead of immediately refunding, place the refund into a time-locked
-    // escrow so the merchant has a window to dispute the cancellation (#569).
+    // EFFECTS: instead of refunding immediately, hold the refund in a
+    // time-locked escrow so the merchant has a window to dispute the
+    // cancellation (#569). The tokens stay in the contract and remain counted
+    // by `total_accounted`; the accounting ledger is only decremented when the
+    // escrow is later released (claim / withdraw / dispute-resolution).
+    //
+    // Atomicity (#604): `write_subscription` above and the escrow `set` below
+    // run inside this single Soroban contract invocation. Soroban applies every
+    // storage write of one invocation as a single atomic transaction — the
+    // `Cancelled` status transition and the `DataKey::CancellationEscrow`
+    // record are committed together or not at all. No observation, eviction, or
+    // re-entrant call can interleave between them, so the escrow can never be
+    // silently dropped while the subscription is marked cancelled.
     if refund_amount > 0 {
-        let now = env.ledger().timestamp();
-        let released_at = now.checked_add(CANCELLATION_ESCROW_WINDOW_SECS)
+        let released_at = now
+            .checked_add(cancellation_escrow_window_secs(env))
             .ok_or(Error::Overflow)?;
 
         let escrow = CancellationEscrow {
             subscription_id,
             amount: refund_amount,
-            token: token_addr.clone(),
+            token: sub.token.clone(),
             subscriber: sub.subscriber.clone(),
             merchant: sub.merchant.clone(),
             released_at,
@@ -1167,23 +1383,22 @@ fn apply_cancellation(
                 subscription_id,
                 subscriber: sub.subscriber.clone(),
                 merchant: sub.merchant.clone(),
-                token: token_addr,
+                token: sub.token.clone(),
                 amount: refund_amount,
                 released_at,
                 timestamp: now,
                 schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                contract_id: env.current_contract_address(),
             },
         );
     }
 
     // Remove from index
-    let merchant_key = DataKey::MerchantSubs(sub.merchant.clone());
-    if let Some(mut ids) = env.storage().instance().get::<_, Vec<u32>>(&merchant_key) {
-        if let Some(idx) = ids.iter().position(|x| x == subscription_id) {
-            let idx_u32 = idx.try_into().map_err(|_| Error::Overflow)?;
-            ids.remove(idx_u32);
-            env.storage().instance().set(&merchant_key, &ids);
-        }
+    let mut ids = crate::merchant::get_merchant_subscription_ids(env, &sub.merchant);
+    if let Some(idx) = ids.iter().position(|x| x == subscription_id) {
+        let idx_u32 = idx.try_into().map_err(|_| Error::Overflow)?;
+        ids.remove(idx_u32);
+        crate::merchant::set_merchant_subscription_ids(env, &sub.merchant, &ids);
     }
 
     let token_key = DataKey::TokenSubs(sub.token.clone());
@@ -1215,6 +1430,7 @@ fn apply_cancellation(
             authorizer,
             refund_amount,
             timestamp: env.ledger().timestamp(),
+            batch_nonce: crate::admin::current_batch_nonce(env),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
         },
     );
@@ -1280,7 +1496,8 @@ pub fn do_schedule_cancel(
     if sub.status == SubscriptionStatus::Cancelled {
         return Err(Error::InvalidStatusTransition);
     }
-    if sub.is_expired(now, env.ledger().sequence()) {
+    // Expiration guard
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return Err(Error::SubscriptionExpired);
     }
 
@@ -1416,6 +1633,280 @@ pub fn do_unschedule_cancel(
     Ok(())
 }
 
+/// Toggle auto-renewal for a subscription.
+///
+/// When `enabled = false` the billing engine will **skip** interval charges
+/// once the interval has elapsed — halting billing at the next natural boundary.
+/// During the *renewal window* (one full interval after the flag was disabled)
+/// the subscriber or merchant may call `set_auto_renew(true)` to re-enable
+/// billing without re-creating the subscription, preserving all history and
+/// metadata. After the window closes the subscription must be cancelled and
+/// re-created to resume billing.
+///
+/// # Authorization
+/// Only the subscription's `subscriber` or `merchant` may toggle.
+/// Any other caller receives [`Error::Forbidden`].
+///
+/// # Guard
+/// Cancelled and expired subscriptions are rejected.
+///
+/// # Events
+/// Emits [`AutoRenewToggledEvent`] on every call (including re-enabling within
+/// the renewal window).
+pub fn do_set_auto_renew(
+    env: &Env,
+    subscription_id: u32,
+    authorizer: Address,
+    enabled: bool,
+) -> Result<(), Error> {
+    authorizer.require_auth();
+
+    let mut sub = get_subscription(env, subscription_id)?;
+
+    let now = env.ledger().timestamp();
+
+    // Reject on terminal states.
+    if sub.status == SubscriptionStatus::Cancelled {
+        return Err(Error::InvalidStatusTransition);
+    }
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
+        return Err(Error::SubscriptionExpired);
+    }
+
+    // Only the subscriber or merchant may change the flag.
+    if authorizer != sub.subscriber && authorizer != sub.merchant {
+        return Err(Error::Forbidden);
+    }
+
+    // When re-enabling after a disable, enforce the renewal window.
+    if enabled {
+        if !sub.auto_renew {
+            // If the renewal window has closed, the subscription cannot be
+            // silently re-activated — it must be cancelled and re-created.
+            if !sub.is_in_renewal_window(now) {
+                return Err(Error::RenewalWindowClosed);
+            }
+            // Clear the disabled timestamp on successful re-enable.
+            sub.auto_renew_disabled_at = None;
+        }
+        // If already enabled, this is a no-op (idempotent).
+    } else {
+        // Disabling for the first time (or after a previous re-enable).
+        if sub.auto_renew {
+            sub.auto_renew_disabled_at = Some(now);
+        }
+        // If already disabled, the disable timestamp is preserved — the
+        // window continues to count from the *first* disable.
+    }
+
+    sub.auto_renew = enabled;
+    write_subscription(env, subscription_id, &sub);
+
+    env.events().publish(
+        (Symbol::new(env, "auto_renew_toggled"), subscription_id),
+        crate::types::AutoRenewToggledEvent {
+            subscription_id,
+            subscriber: sub.subscriber.clone(),
+            merchant: sub.merchant.clone(),
+            enabled,
+            authorizer,
+            timestamp: now,
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+        },
+    );
+
+    Ok(())
+}
+
+/// Update a subscription's billing interval with consent from both parties.
+///
+/// The current billing period remains anchored to `last_payment_timestamp`;
+/// changing the interval changes the next due timestamp to
+/// `last_payment_timestamp + interval_seconds`.
+pub fn do_update_subscription_interval(
+    env: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    merchant: Address,
+    interval_seconds: u64,
+) -> Result<(), Error> {
+    subscriber.require_auth();
+    merchant.require_auth();
+
+    let mut sub = get_subscription(env, subscription_id)?;
+    if sub.subscriber != subscriber || sub.merchant != merchant {
+        return Err(Error::Unauthorized);
+    }
+
+    if sub.status == SubscriptionStatus::Cancelled {
+        return Err(Error::InvalidStatusTransition);
+    }
+    if sub.status == SubscriptionStatus::Expired
+        || emit_subscription_expired_once(env, subscription_id, &mut sub)
+    {
+        return Err(Error::SubscriptionExpired);
+    }
+    if sub.status == SubscriptionStatus::Archived {
+        return Err(Error::NotActive);
+    }
+
+    validate_interval(interval_seconds)?;
+    sub.interval_seconds = interval_seconds;
+    write_subscription(env, subscription_id, &sub);
+    Ok(())
+}
+
+/// Configure (or clear) a per-billing-cycle spending cap for a subscription.
+///
+/// When `Some(cap)`, the billing engine must not charge more than `cap` within
+/// a single billing interval. `None` removes the cap.
+///
+/// # Authorization
+/// Only the subscription's `subscriber` may set the cap.
+///
+/// # Validation
+/// - `cap` must be strictly positive when `Some`.
+/// - Subscription must not be in a terminal state.
+///
+/// # Events
+/// Emits [`IntervalSpendingCapSetEvent`].
+pub fn do_set_interval_spending_cap(
+    env: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    cap: Option<i128>,
+) -> Result<(), Error> {
+    subscriber.require_auth();
+
+    let mut sub = get_subscription(env, subscription_id)?;
+    if sub.subscriber != subscriber {
+        return Err(Error::Unauthorized);
+    }
+
+    if matches!(
+        sub.status,
+        SubscriptionStatus::Cancelled | SubscriptionStatus::Expired | SubscriptionStatus::Archived
+    ) {
+        return Err(Error::InvalidStatusTransition);
+    }
+
+    if let Some(c) = cap {
+        if c <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+    }
+
+    let previous = sub.interval_spending_cap;
+    sub.interval_spending_cap = cap;
+    write_subscription(env, subscription_id, &sub);
+
+    env.events().publish(
+        (Symbol::new(env, "interval_spending_cap_set"), subscription_id),
+        crate::types::IntervalSpendingCapSetEvent {
+            subscription_id,
+            subscriber,
+            previous_cap: previous,
+            cap,
+            timestamp: env.ledger().timestamp(),
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+        },
+    );
+
+    Ok(())
+}
+
+/// Transfer subscription ownership directly to a new subscriber with mutual auth.
+///
+/// Both the current `subscriber` and the `new_subscriber` must authorize the
+/// call. The subscription's subscriber-indexed lookups and active-subscription
+/// counts are updated atomically.
+///
+/// # Authorization
+/// Mutual: `subscriber.require_auth()` and `new_subscriber.require_auth()`.
+///
+/// # Validation
+/// - `sub.subscriber` must equal `subscriber`.
+/// - `new_subscriber` must be a valid transfer target (not the same address,
+///   not blocklisted).
+/// - Terminal states (`Cancelled` / `Expired` / `Archived`) are rejected.
+///
+/// # Events
+/// Emits [`SubscriptionTransferredEvent`].
+pub fn do_transfer_subscription(
+    env: &Env,
+    subscription_id: u32,
+    subscriber: Address,
+    new_subscriber: Address,
+) -> Result<(), Error> {
+    subscriber.require_auth();
+    new_subscriber.require_auth();
+
+    let mut sub = get_subscription(env, subscription_id)?;
+    if sub.subscriber != subscriber {
+        return Err(Error::Unauthorized);
+    }
+
+    validate_transfer_target(env, &subscriber, &new_subscriber)?;
+
+    if matches!(
+        sub.status,
+        SubscriptionStatus::Cancelled | SubscriptionStatus::Expired | SubscriptionStatus::Archived
+    ) {
+        return Err(Error::InvalidStatusTransition);
+    }
+
+    let counts_toward_active_cap = matches!(
+        sub.status,
+        SubscriptionStatus::Active
+            | SubscriptionStatus::GracePeriod
+            | SubscriptionStatus::InsufficientBalance
+    );
+
+    // Remove from old subscriber's index
+    let old_subscriber_key = DataKey::SubscriberSubs(sub.subscriber.clone());
+    if let Some(mut ids) = env.storage().instance().get::<_, Vec<u32>>(&old_subscriber_key) {
+        if let Some(idx) = ids.iter().position(|x| x == subscription_id) {
+            let idx_u32 = idx.try_into().map_err(|_| Error::Overflow)?;
+            ids.remove(idx_u32);
+            env.storage().instance().set(&old_subscriber_key, &ids);
+        }
+    }
+
+    // Add to new subscriber's index
+    let new_subscriber_key = DataKey::SubscriberSubs(new_subscriber.clone());
+    let mut new_ids: Vec<u32> = env
+        .storage()
+        .instance()
+        .get(&new_subscriber_key)
+        .unwrap_or(Vec::new(env));
+    if !new_ids.iter().any(|x| x == subscription_id) {
+        new_ids.push_back(subscription_id);
+    }
+    env.storage().instance().set(&new_subscriber_key, &new_ids);
+
+    if counts_toward_active_cap {
+        decrement_subscriber_active_count(env, &sub.subscriber);
+        increment_subscriber_active_count(env, &new_subscriber);
+    }
+
+    let from = sub.subscriber.clone();
+    sub.subscriber = new_subscriber.clone();
+    write_subscription(env, subscription_id, &sub);
+
+    env.events().publish(
+        (Symbol::new(env, "subscription_transferred"), subscription_id),
+        crate::types::SubscriptionTransferredEvent {
+            subscription_id,
+            from,
+            to: new_subscriber,
+            timestamp: env.ledger().timestamp(),
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+        },
+    );
+
+    Ok(())
+}
+
 /// Pause a subscription (no charges until resumed).
 ///
 /// # Authorization
@@ -1436,9 +1927,10 @@ pub fn do_pause_subscription(
 ) -> Result<(), Error> {
     authorizer.require_auth();
 
-    let sub = get_subscription(env, subscription_id)?;
+    let mut sub = get_subscription(env, subscription_id)?;
 
-    if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
+    // Expiration guard
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return Err(Error::SubscriptionExpired);
     }
 
@@ -1451,7 +1943,13 @@ pub fn do_pause_subscription(
         return Ok(());
     }
 
-    apply_pause(env, subscription_id, sub, authorizer)
+    let role = if authorizer == sub.subscriber {
+        crate::types::PauseInitiatorRole::Subscriber
+    } else {
+        crate::types::PauseInitiatorRole::Merchant
+    };
+
+    apply_pause(env, subscription_id, sub, authorizer, role)
 }
 
 /// Mutation tail shared by single ([`do_pause_subscription`]) and bulk
@@ -1460,16 +1958,22 @@ pub fn do_pause_subscription(
 /// The caller is responsible for **all** authorization and for verifying that
 /// `sub` is neither expired nor already `Paused`. This helper performs the
 /// `Active -> Paused` transition, persists it, and emits [`SubscriptionPausedEvent`].
-/// `authorizer` is recorded verbatim in the emitted event.
+/// `authorizer` is recorded verbatim in the emitted event, and `initiator_role`
+/// communicates whether the pause was subscriber-, merchant-, or admin-initiated.
 fn apply_pause(
     env: &Env,
     subscription_id: u32,
     mut sub: Subscription,
     authorizer: Address,
+    initiator_role: crate::types::PauseInitiatorRole,
 ) -> Result<(), Error> {
     transition_to(&mut sub.status, SubscriptionStatus::Paused)?;
 
     write_subscription(env, subscription_id, &sub);
+    env.storage()
+        .persistent()
+        .set(&DataKey::PauseStart(subscription_id), &env.ledger().timestamp());
+    extend_subscription_ttl(env, &DataKey::PauseStart(subscription_id));
     // Only `Active -> Paused` is a valid transition here (see state_machine),
     // so this always corresponds to a subscription actually leaving `Active`.
     decrement_subscriber_active_count(env, &sub.subscriber);
@@ -1478,12 +1982,44 @@ fn apply_pause(
         (Symbol::new(env, "sub_paused"), subscription_id),
         crate::types::SubscriptionPausedEvent {
             subscription_id,
-            authorizer,
+            paused_by: authorizer,
+            initiator_role,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::SUBSCRIPTION_PAUSED_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
+    Ok(())
+}
+
+fn finish_pause_window(env: &Env, subscription_id: u32, now: u64) -> Result<(), Error> {
+    let pause_start = env
+        .storage()
+        .persistent()
+        .get::<_, u64>(&DataKey::PauseStart(subscription_id));
+    let Some(pause_start) = pause_start else {
+        return Ok(());
+    };
+    extend_subscription_ttl(env, &DataKey::PauseStart(subscription_id));
+
+    let paused_seconds = now.saturating_sub(pause_start);
+    let previous = env
+        .storage()
+        .persistent()
+        .get::<_, u64>(&DataKey::PausedDuration(subscription_id))
+        .unwrap_or(0);
+    let accumulated = previous
+        .checked_add(paused_seconds)
+        .ok_or(Error::Overflow)?;
+
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PauseStart(subscription_id));
+    env.storage()
+        .persistent()
+        .set(&DataKey::PausedDuration(subscription_id), &accumulated);
+    extend_subscription_ttl(env, &DataKey::PausedDuration(subscription_id));
     Ok(())
 }
 
@@ -1508,7 +2044,8 @@ pub fn do_resume_subscription(
 
     let mut sub = get_subscription(env, subscription_id)?;
 
-    if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
+    // Expiration guard
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return Err(Error::SubscriptionExpired);
     }
     if authorizer != sub.subscriber && authorizer != sub.merchant {
@@ -1522,16 +2059,30 @@ pub fn do_resume_subscription(
     if sub.status == SubscriptionStatus::Active {
         return Ok(());
     }
-    if (sub.status == SubscriptionStatus::InsufficientBalance
-        || sub.status == SubscriptionStatus::GracePeriod)
-        && sub.prepaid_balance < sub.amount
+    if sub.status == SubscriptionStatus::InsufficientBalance
+        || sub.status == SubscriptionStatus::GracePeriod
     {
-        return Err(Error::InsufficientBalance);
+        // A resumed subscription must have enough prepaid funds to cover the
+        // next interval before it is allowed back into Active.
+        if sub.prepaid_balance < sub.amount {
+            return Err(Error::InsufficientBalance);
+        }
     }
 
     let previous_status = sub.status;
     transition_to(&mut sub.status, SubscriptionStatus::Active)?;
 
+    if previous_status == SubscriptionStatus::Paused {
+        finish_pause_window(env, subscription_id, env.ledger().timestamp())?;
+    }
+    // Recovering from `InsufficientBalance` (or `GracePeriod`) via an explicit
+    // resume clears the consecutive-failure counter so the auto-cancel
+    // threshold starts fresh.
+    if previous_status == SubscriptionStatus::InsufficientBalance
+        || previous_status == SubscriptionStatus::GracePeriod
+    {
+        sub.consecutive_failed_charges = 0;
+    }
     write_subscription(env, subscription_id, &sub);
     // Only re-increment when resuming from `Paused`: that's the only source
     // state this contract ever decremented the counter for. Resuming from
@@ -1552,9 +2103,69 @@ pub fn do_resume_subscription(
             previous_status,
             timestamp: env.ledger().timestamp(),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
+    Ok(())
+}
+
+/// Legacy admin entrypoint retained for ABI compatibility.
+///
+/// Expired subscriptions are terminal and cannot be reactivated. An already
+/// active subscription remains an idempotent no-op.
+pub fn do_reactivate_subscription(
+    env: &Env,
+    admin: Address,
+    subscription_id: u32,
+) -> Result<(), Error> {
+    crate::admin::require_admin_auth(env, &admin)?;
+
+    let mut sub = get_subscription(env, subscription_id)?;
+
+    // Idempotent: an already-active subscription needs no reactivation.
+    if sub.status == SubscriptionStatus::Active {
+        return Ok(());
+    }
+    Err(Error::InvalidStatusTransition)
+}
+
+/// Resume a subscription paused while its subscriber was blocklisted.
+///
+/// Blocklist removal is an administrative recovery operation, so it cannot
+/// call [`do_resume_subscription`] (which intentionally requires the
+/// subscriber or merchant).  Keep the transition in this module so the
+/// active-subscription index and lifecycle event remain consistent.
+pub(crate) fn resume_after_blocklist_removal(
+    env: &Env,
+    subscription_id: u32,
+    authorizer: Address,
+) -> Result<(), Error> {
+    let mut sub = get_subscription(env, subscription_id)?;
+    if sub.status != SubscriptionStatus::Paused {
+        return Ok(());
+    }
+
+    let previous_status = sub.status;
+    transition_to(&mut sub.status, SubscriptionStatus::Active)?;
+    finish_pause_window(env, subscription_id, env.ledger().timestamp())?;
+    sub.consecutive_failed_charges = 0;
+    write_subscription(env, subscription_id, &sub);
+    increment_subscriber_active_count(env, &sub.subscriber);
+
+    env.events().publish(
+        (Symbol::new(env, "sub_resumed"), subscription_id),
+        crate::types::SubscriptionResumedEvent {
+            subscription_id,
+            subscriber: sub.subscriber,
+            merchant: sub.merchant,
+            authorizer,
+            previous_status,
+            timestamp: env.ledger().timestamp(),
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
+        },
+    );
     Ok(())
 }
 
@@ -1612,12 +2223,13 @@ fn bulk_pause_one(
     subscription_id: u32,
     caller: &Address,
 ) -> crate::types::BulkSubscriptionResult {
-    let sub = match get_subscription(env, subscription_id) {
+    let mut sub = match get_subscription(env, subscription_id) {
         Ok(s) => s,
         Err(e) => return bulk_failed(subscription_id, e),
     };
 
-    if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
+    // Expiration guard
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return bulk_failed(subscription_id, Error::SubscriptionExpired);
     }
 
@@ -1626,7 +2238,7 @@ fn bulk_pause_one(
         return bulk_skipped(subscription_id);
     }
 
-    match apply_pause(env, subscription_id, sub, caller.clone()) {
+    match apply_pause(env, subscription_id, sub, caller.clone(), crate::types::PauseInitiatorRole::Admin) {
         Ok(()) => bulk_changed(subscription_id),
         Err(e) => bulk_failed(subscription_id, e),
     }
@@ -1642,12 +2254,13 @@ fn bulk_cancel_one(
     subscription_id: u32,
     caller: &Address,
 ) -> crate::types::BulkSubscriptionResult {
-    let sub = match get_subscription(env, subscription_id) {
+    let mut sub = match get_subscription(env, subscription_id) {
         Ok(s) => s,
         Err(e) => return bulk_failed(subscription_id, e),
     };
 
-    if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
+    // Expiration guard
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return bulk_failed(subscription_id, Error::SubscriptionExpired);
     }
 
@@ -1883,7 +2496,9 @@ fn bulk_deposit_one(
 
     let now = env.ledger().timestamp();
     // Expiration guard
-    if sub.is_expired(now) {
+    if sub.status == SubscriptionStatus::Expired
+        || sub.is_expired(now, env.ledger().sequence())
+    {
         return crate::types::BulkDepositResult {
             subscription_id,
             success: false,
@@ -1945,6 +2560,7 @@ fn bulk_deposit_one(
             new_balance,
             timestamp: env.ledger().timestamp(),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -2082,16 +2698,26 @@ pub fn do_charge_one_off(
 
     let now = env.ledger().timestamp();
     // Expiration guard
-    if sub.is_expired(now, env.ledger().sequence()) {
+    if sub.status == SubscriptionStatus::Expired
+        || sub.is_expired(now, env.ledger().sequence())
+    {
         if sub.status != SubscriptionStatus::Expired {
-            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
+            crate::charge_core::transition_with_event(
+                env,
+                subscription_id,
+                &mut sub.status,
+                SubscriptionStatus::Expired,
+                now,
+            )?;
             write_subscription(env, subscription_id, &sub);
             env.events().publish(
                 (Symbol::new(env, "subscription_expired"), subscription_id),
                 crate::types::SubscriptionExpiredEvent {
                     subscription_id,
                     timestamp: now,
+                    batch_nonce: crate::admin::current_batch_nonce(env),
                     schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                    contract_id: env.current_contract_address(),
                 },
             );
         }
@@ -2102,7 +2728,7 @@ pub fn do_charge_one_off(
     if let Some(ref k) = idem_key {
         let hashed = crate::idempotency::hash_idem_key(
             env,
-            crate::nonce::DOMAIN_CHARGE_ONEOFF,
+            crate::nonce::DOMAIN_CHARGE_ONEOFF.as_u32(),
             subscription_id,
             k,
         );
@@ -2115,9 +2741,15 @@ pub fn do_charge_one_off(
         return Err(Error::Unauthorized);
     }
     if let Some(cap) = sub.lifetime_cap {
-        if sub.lifetime_charged >= cap {
+        if crate::subscription::lifetime_cap_reached(cap, sub.lifetime_charged) {
             if sub.status != SubscriptionStatus::Cancelled {
-                transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+                crate::charge_core::transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::Cancelled,
+                    now,
+                )?;
                 write_subscription(env, subscription_id, &sub);
                 env.events().publish(
                     (Symbol::new(env, "lifetime_cap_reached"), subscription_id),
@@ -2126,6 +2758,7 @@ pub fn do_charge_one_off(
                         lifetime_cap: cap,
                         lifetime_charged: sub.lifetime_charged,
                         timestamp: now,
+                        batch_nonce: crate::admin::current_batch_nonce(env),
                         schema_version: crate::types::EVENT_SCHEMA_VERSION,
                     },
                 );
@@ -2147,7 +2780,13 @@ pub fn do_charge_one_off(
     let new_charged = safe_add(sub.lifetime_charged, amount)?;
     if let Some(cap) = sub.lifetime_cap {
         if new_charged > cap {
-            transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+            crate::charge_core::transition_with_event(
+                env,
+                subscription_id,
+                &mut sub.status,
+                SubscriptionStatus::Cancelled,
+                env.ledger().timestamp(),
+            )?;
             write_subscription(env, subscription_id, &sub);
             env.events().publish(
                 (Symbol::new(env, "lifetime_cap_reached"), subscription_id),
@@ -2156,6 +2795,7 @@ pub fn do_charge_one_off(
                     lifetime_cap: cap,
                     lifetime_charged: sub.lifetime_charged,
                     timestamp: now,
+                    batch_nonce: crate::admin::current_batch_nonce(env),
                     schema_version: crate::types::EVENT_SCHEMA_VERSION,
                 },
             );
@@ -2165,7 +2805,7 @@ pub fn do_charge_one_off(
     sub.lifetime_charged = new_charged;
     let cap_reached = sub
         .lifetime_cap
-        .map(|cap| sub.lifetime_charged >= cap)
+        .map(|cap| crate::subscription::lifetime_cap_reached(cap, sub.lifetime_charged))
         .unwrap_or(false);
 
     sub.prepaid_balance = safe_sub(sub.prepaid_balance, amount)?;
@@ -2174,8 +2814,12 @@ pub fn do_charge_one_off(
     let treasury_opt = crate::admin::get_treasury(env);
     let (merchant_amount, fee_amount) = if fee_bps > 0 {
         if let Some(ref _t) = treasury_opt {
-            let fee = amount * fee_bps as i128 / 10_000i128;
-            (amount - fee, fee)
+            // Minimum-fee floor: if fee_bps > 0 and the integer division rounds
+            // to 0 (amount < 10_000 / fee_bps), enforce a floor of 1 base unit
+            // to prevent fee evasion via very small one-off charge amounts.
+            let fee = (amount * fee_bps as i128 / 10_000i128).max(1);
+            let net = safe_sub(amount, fee)?;
+            (net, fee)
         } else {
             (amount, 0i128)
         }
@@ -2216,7 +2860,13 @@ pub fn do_charge_one_off(
     };
 
     if cap_reached {
-        transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+        crate::charge_core::transition_with_event(
+            env,
+            subscription_id,
+            &mut sub.status,
+            SubscriptionStatus::Cancelled,
+            now,
+        )?;
 
         if let Some(cap) = sub.lifetime_cap {
             env.events().publish(
@@ -2226,6 +2876,7 @@ pub fn do_charge_one_off(
                     lifetime_cap: cap,
                     lifetime_charged: sub.lifetime_charged,
                     timestamp: env.ledger().timestamp(),
+                    batch_nonce: crate::admin::current_batch_nonce(env),
                     schema_version: crate::types::EVENT_SCHEMA_VERSION,
                 },
             );
@@ -2236,6 +2887,7 @@ pub fn do_charge_one_off(
         subscription_id,
         amount,
         sub.merchant.clone(),
+        sub.token.clone(),
         BillingChargeKind::OneOff,
         env.ledger().timestamp(),
         env.ledger().timestamp(),
@@ -2259,11 +2911,11 @@ pub fn do_charge_one_off(
     if let Some(k) = idem_key {
         let hashed = crate::idempotency::hash_idem_key(
             env,
-            crate::nonce::DOMAIN_CHARGE_ONEOFF,
+            crate::nonce::DOMAIN_CHARGE_ONEOFF.as_u32(),
             subscription_id,
             &k,
         );
-        crate::idempotency::push_key(env, subscription_id, &hashed);
+        crate::idempotency::push_key(env, subscription_id, &hashed, now)?;
     }
 
     Ok(())
@@ -2378,6 +3030,9 @@ pub fn do_finalize_emergency_withdraw(
             amount: amount_to_refund,
             timestamp: now,
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            // `subscriber.require_auth()` + the `subscriber == sub.subscriber`
+            // check above already pinned this call to the subscriber path.
+            initiator_role: crate::types::RecoveryInitiatorRole::Subscriber,
         },
     );
 
@@ -2452,15 +3107,69 @@ pub fn do_withdraw_subscriber_funds(
         return Err(Error::InvalidStatusTransition);
     }
 
-    let amount_to_refund = sub.prepaid_balance;
+    let mut amount_to_refund = sub.prepaid_balance;
+    let mut has_escrow = false;
+    
+    // If no prepaid balance, check if there's a claimable escrow
+    if amount_to_refund <= 0 {
+        if let Some(escrow) = env
+            .storage()
+            .persistent()
+            .get::<_, CancellationEscrow>(&DataKey::CancellationEscrow(subscription_id))
+        {
+            if subscriber != escrow.subscriber {
+                return Err(Error::Forbidden);
+            }
+
+            extend_subscription_ttl(env, &DataKey::CancellationEscrow(subscription_id));
+            
+            let now = env.ledger().timestamp();
+            if now < escrow.released_at {
+                return Err(Error::EscrowNotReleased);
+            }
+            
+            // Check if there's an active dispute
+            if env
+                .storage()
+                .instance()
+                .has(&DataKey::SubscriptionDispute(subscription_id))
+            {
+                return Err(Error::DisputeAlreadyOpen);
+            }
+            
+            amount_to_refund = escrow.amount;
+            has_escrow = true;
+        } else {
+            return Err(Error::InvalidAmount);
+        }
+    }
+
     if amount_to_refund <= 0 {
         return Err(Error::InvalidAmount);
     }
 
-    // EFFECTS: zero the balance before the external token transfer (CEI pattern).
-    sub.prepaid_balance = 0;
-    let token_addr = sub.token.clone();
-    write_subscription(env, subscription_id, &sub);
+    let token_addr = if has_escrow {
+        // Get token address from escrow
+        env.storage()
+            .persistent()
+            .get::<_, CancellationEscrow>(&DataKey::CancellationEscrow(subscription_id))
+            .unwrap()
+            .token
+    } else {
+        sub.token.clone()
+    };
+
+    // EFFECTS: Update state before external interactions (CEI pattern)
+    if has_escrow {
+        // Remove escrow record
+        env.storage()
+            .persistent()
+            .remove(&DataKey::CancellationEscrow(subscription_id));
+    } else {
+        // Zero the prepaid balance
+        sub.prepaid_balance = 0;
+        write_subscription(env, subscription_id, &sub);
+    }
 
     // INTERACTIONS: transfer refund from vault to subscriber.
     let token_client = soroban_sdk::token::Client::new(env, &token_addr);
@@ -2471,6 +3180,21 @@ pub fn do_withdraw_subscriber_funds(
     );
     crate::accounting::sub_total_accounted(env, &token_addr, amount_to_refund)?;
 
+    if has_escrow {
+        // Emit escrow release event for consistency
+        env.events().publish(
+            (Symbol::new(env, "cancellation_escrow_released"), subscription_id),
+            CancellationEscrowReleasedEvent {
+                subscription_id,
+                subscriber: subscriber.clone(),
+                amount: amount_to_refund,
+                timestamp: env.ledger().timestamp(),
+                schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                contract_id: env.current_contract_address(),
+            },
+        );
+    }
+
     env.events().publish(
         (Symbol::new(env, "sub_withdrawn"), subscription_id),
         SubscriberWithdrawalEvent {
@@ -2480,6 +3204,9 @@ pub fn do_withdraw_subscriber_funds(
             amount: amount_to_refund,
             timestamp: env.ledger().timestamp(),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            // `subscriber.require_auth()` + the `subscriber == sub.subscriber`
+            // check above already pinned this call to the subscriber path.
+            initiator_role: crate::types::RecoveryInitiatorRole::Subscriber,
         },
     );
 
@@ -2603,9 +3330,14 @@ pub fn do_deposit_funds_on_behalf(
     subscription_id: u32,
     payer: Address,
     amount: i128,
-    idem_key: Option<soroban_sdk::BytesN<32>>,
+    nonce: Option<u64>,
 ) -> Result<(), Error> {
     payer.require_auth();
+
+    // Check and advance nonce BEFORE any state mutations (replay protection)
+    if let Some(nonce_val) = nonce {
+        crate::nonce::check_and_advance(env, &payer, crate::nonce::DOMAIN_DEPOSIT_FUNDS, nonce_val)?;
+    }
 
     let mut sub = get_subscription(env, subscription_id)?;
     let subscriber = sub.subscriber.clone();
@@ -2643,7 +3375,9 @@ pub fn do_deposit_funds_on_behalf(
     }
 
     // Expiration guard
-    if sub.is_expired(now) {
+    if sub.status == SubscriptionStatus::Expired
+        || sub.is_expired(now, env.ledger().sequence())
+    {
         if sub.status != SubscriptionStatus::Expired {
             transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
             write_subscription(env, subscription_id, &sub);
@@ -2652,24 +3386,13 @@ pub fn do_deposit_funds_on_behalf(
                 crate::types::SubscriptionExpiredEvent {
                     subscription_id,
                     timestamp: now,
+                    batch_nonce: crate::admin::current_batch_nonce(env),
                     schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                    contract_id: env.current_contract_address(),
                 },
             );
         }
         return Err(Error::SubscriptionExpired);
-    }
-
-    // Idempotent return
-    if let Some(ref k) = idem_key {
-        let hashed = crate::idempotency::hash_idem_key(
-            env,
-            crate::nonce::DOMAIN_DEPOSIT_FUNDS,
-            subscription_id,
-            k,
-        );
-        if crate::idempotency::check_key(env, subscription_id, &hashed) {
-            return Ok(());
-        }
     }
 
     let token_addr = sub.token.clone();
@@ -2736,19 +3459,9 @@ pub fn do_deposit_funds_on_behalf(
                 previous_status: SubscriptionStatus::Paused,
                 timestamp: now,
                 schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                contract_id: env.current_contract_address(),
             },
         );
-    }
-
-    // Record idempotency key
-    if let Some(k) = idem_key {
-        let hashed = crate::idempotency::hash_idem_key(
-            env,
-            crate::nonce::DOMAIN_DEPOSIT_FUNDS,
-            subscription_id,
-            &k,
-        );
-        crate::idempotency::push_key(env, subscription_id, &hashed);
     }
 
     Ok(())
@@ -2843,10 +3556,22 @@ fn resolve_cap(env: &Env, merchant: &Address, explicit_cap: Option<i128>) -> Opt
     get_global_cap_default(env)
 }
 
+pub(crate) fn lifetime_cap_reached(cap: i128, lifetime_charged: i128) -> bool {
+    let cap_i128: i128 = cap as i128;
+    let charged_i128: i128 = lifetime_charged as i128;
+    charged_i128 >= cap_i128
+}
+
+pub(crate) fn lifetime_cap_remaining(cap: i128, lifetime_charged: i128) -> i128 {
+    let cap_i128: i128 = cap as i128;
+    let charged_i128: i128 = lifetime_charged as i128;
+    cap_i128.saturating_sub(charged_i128).max(0)
+}
+
 /// Reject a deposit that would lock funds beyond the remaining chargeable cap.
 fn enforce_deposit_cap(sub: &Subscription, deposit: i128) -> Result<(), Error> {
     if let Some(cap) = sub.lifetime_cap {
-        let chargeable_remaining = cap.saturating_sub(sub.lifetime_charged);
+        let chargeable_remaining = lifetime_cap_remaining(cap, sub.lifetime_charged);
         let depositable_remaining = chargeable_remaining.saturating_sub(sub.prepaid_balance);
         if deposit > depositable_remaining {
             return Err(Error::LifetimeCapReached);
@@ -2976,6 +3701,7 @@ pub fn do_create_plan_template(
 ) -> Result<u32, Error> {
     merchant.require_auth();
 
+    crate::validation::validate_subscription_amount(amount)?;
     validate_interval(interval_seconds)?;
 
     // Validate lifetime_cap if provided
@@ -2993,6 +3719,7 @@ pub fn do_create_plan_template(
         amount,
         interval_seconds,
         trial_seconds: 0,
+        trial_period_seconds: None,
         usage_enabled,
         lifetime_cap,
         template_key: plan_id,
@@ -3030,6 +3757,7 @@ pub fn do_create_plan_template_with_token(
     lifetime_cap: Option<i128>,
 ) -> Result<u32, Error> {
     merchant.require_auth();
+    crate::validation::validate_subscription_amount(amount)?;
     validate_interval(interval_seconds)?;
     if !crate::admin::is_token_accepted(env, &token) {
         return Err(Error::InvalidInput);
@@ -3047,6 +3775,7 @@ pub fn do_create_plan_template_with_token(
         amount,
         interval_seconds,
         trial_seconds: 0,
+        trial_period_seconds: None,
         usage_enabled,
         lifetime_cap,
         template_key: plan_id,
@@ -3086,6 +3815,7 @@ pub fn do_create_subscription_from_plan(
     enforce_creation_rate_limit(env, &subscriber)?;
 
     let plan = get_plan_template(env, plan_template_id)?;
+    crate::validation::validate_subscription_amount(plan.amount)?;
 
     if plan.is_disabled {
         return Err(Error::InvalidInput);
@@ -3122,28 +3852,44 @@ pub fn do_create_subscription_from_plan(
     enforce_plan_concurrency_limit(env, &subscriber, plan_template_id)?;
 
     let id: u32 = crate::admin::read_config(env, &DataKey::NextId).unwrap_or(0);
-    let next_id = id.checked_add(1).ok_or(Error::Overflow)?;
+
+    // Enforce the global total-subscriptions ceiling before allocating an ID
+    // (see `MAX_TOTAL_SUBSCRIPTIONS`). Aligns `create_subscription_from_plan`
+    // with the `create_subscription` / `create_subscription_with_token` paths;
+    // previously this path returned `Error::Overflow` at `u32::MAX` with no
+    // ceiling check at all.
+    if id >= crate::MAX_TOTAL_SUBSCRIPTIONS {
+        return Err(Error::SubscriptionLimitReached);
+    }
+    let next_id = id.checked_add(1).ok_or(Error::SubscriptionLimitReached)?;
     crate::admin::write_config(env, &DataKey::NextId, &next_id);
 
     let resolved_cap = resolve_cap(env, &plan.merchant, plan.lifetime_cap);
+    let now = env.ledger().timestamp();
+    let trial_delay = plan.effective_trial_period_seconds();
     let sub = Subscription {
+        schema_version: crate::types::SUBSCRIPTION_SCHEMA_VERSION,
         subscriber: subscriber.clone(),
         merchant: plan.merchant.clone(),
         token: plan.token.clone(),
         amount: plan.amount,
         interval_seconds: plan.interval_seconds,
-        last_payment_timestamp: env.ledger().timestamp(),
+        last_payment_timestamp: now.saturating_add(trial_delay),
         status: SubscriptionStatus::Active,
         prepaid_balance: 0i128,
         usage_enabled: plan.usage_enabled,
         lifetime_cap: resolved_cap,
         lifetime_charged: 0i128,
-        start_time: env.ledger().timestamp(),
+        start_time: now,
         expires_at: None,
         grace_start_timestamp: None,
         cancel_at: None,
+        auto_renew: true,
+        auto_renew_disabled_at: None,
         expires_at_ledger: None,
         sub_account_label,
+        proration_enabled: false,
+        auto_pause_threshold: 0u32,
     };
 
     write_subscription(env, id, &sub);
@@ -3156,14 +3902,9 @@ pub fn do_create_subscription_from_plan(
         .set(&sub_plan_storage_key, &plan_template_id);
 
     // Maintain merchant -> subscription-ID index
-    let merchant_key = DataKey::MerchantSubs(plan.merchant.clone());
-    let mut ids: Vec<u32> = env
-        .storage()
-        .instance()
-        .get(&merchant_key)
-        .unwrap_or(Vec::new(env));
+    let mut ids = crate::merchant::get_merchant_subscription_ids(env, &plan.merchant);
     ids.push_back(id);
-    env.storage().instance().set(&merchant_key, &ids);
+    crate::merchant::set_merchant_subscription_ids(env, &plan.merchant, &ids);
 
     // Maintain token -> subscription-ID index
     let token_key = DataKey::TokenSubs(plan.token.clone());
@@ -3174,6 +3915,16 @@ pub fn do_create_subscription_from_plan(
         .unwrap_or(Vec::new(env));
     token_ids.push_back(id);
     env.storage().instance().set(&token_key, &token_ids);
+
+    // Maintain subscriber -> subscription-ID index
+    let subscriber_key = DataKey::SubscriberSubs(subscriber.clone());
+    let mut subscriber_ids: Vec<u32> = env
+        .storage()
+        .instance()
+        .get(&subscriber_key)
+        .unwrap_or(Vec::new(env));
+    subscriber_ids.push_back(id);
+    env.storage().instance().set(&subscriber_key, &subscriber_ids);
 
     env.events().publish(
         (TOPIC_CREATED, id),
@@ -3186,6 +3937,7 @@ pub fn do_create_subscription_from_plan(
             interval_seconds: plan.interval_seconds,
             lifetime_cap: plan.lifetime_cap,
             expires_at: None,
+            expires_at_ledger: None,
             timestamp: env.ledger().timestamp(),
             schema_version: crate::types::EVENT_SCHEMA_VERSION,
         },
@@ -3205,6 +3957,7 @@ pub fn do_update_plan_template(
 ) -> Result<u32, Error> {
     merchant.require_auth();
 
+    crate::validation::validate_subscription_amount(amount)?;
     validate_interval(interval_seconds)?;
 
     // Validate lifetime_cap if provided
@@ -3230,12 +3983,16 @@ pub fn do_update_plan_template(
 
     let new_plan_id = next_plan_id(env);
     let new_version = existing.version.checked_add(1).ok_or(Error::Overflow)?;
+    let trial_period_seconds = existing
+        .trial_period_seconds
+        .or((existing.trial_seconds > 0).then_some(existing.trial_seconds));
     let updated = PlanTemplate {
         merchant: merchant.clone(),
         token,
         amount,
         interval_seconds,
         trial_seconds: existing.trial_seconds,
+        trial_period_seconds,
         usage_enabled,
         lifetime_cap,
         template_key: existing.template_key,
@@ -3307,6 +4064,7 @@ pub fn do_migrate_subscription_to_plan(
 ) -> Result<(), Error> {
     subscriber.require_auth();
     crate::blocklist::require_not_blocklisted(env, &subscriber)?;
+    let _ = &env;
 
     let mut sub = get_subscription(env, subscription_id)?;
     if sub.subscriber != subscriber {
@@ -3326,6 +4084,7 @@ pub fn do_migrate_subscription_to_plan(
 
     let current_plan = get_plan_template(env, current_plan_id)?;
     let new_plan = get_plan_template(env, new_plan_template_id)?;
+    crate::validation::validate_subscription_amount(new_plan.amount)?;
 
     // Enforce migration within the same logical template family.
     if current_plan.template_key != new_plan.template_key {
@@ -3349,7 +4108,9 @@ pub fn do_migrate_subscription_to_plan(
 
     // Enforce compatibility of lifetime caps: cannot migrate into a cap that is already exceeded.
     if let Some(cap) = new_plan.lifetime_cap {
-        if sub.lifetime_charged > cap {
+        let cap_i128: i128 = cap as i128;
+        let charged_i128: i128 = sub.lifetime_charged as i128;
+        if charged_i128 > cap_i128 {
             return Err(Error::LifetimeCapReached);
         }
         sub.lifetime_cap = Some(cap);
@@ -3362,6 +4123,10 @@ pub fn do_migrate_subscription_to_plan(
     sub.amount = new_plan.amount;
     sub.interval_seconds = new_plan.interval_seconds;
     sub.usage_enabled = new_plan.usage_enabled;
+
+    // Migration to a new plan version resets the consecutive-failure counter
+    // so the auto-cancel threshold is evaluated against the new terms.
+    sub.consecutive_failed_charges = 0;
 
     write_subscription(env, subscription_id, &sub);
     env.storage()
@@ -3426,9 +4191,11 @@ pub fn get_plan_max_active_subs(env: &Env, plan_template_id: u32) -> u32 {
 pub fn do_set_subscriber_credit_limit(
     env: &Env,
     admin: Address,
+    merchant: Address,
     subscriber: Address,
     token: Address,
     limit: i128,
+    expires_at: Option<u64>,
 ) -> Result<(), Error> {
     super::require_admin_auth(env, &admin)?;
 
@@ -3436,9 +4203,40 @@ pub fn do_set_subscriber_credit_limit(
         return Err(Error::InvalidAmount);
     }
 
+    let record = crate::types::CreditLimitRecord { limit, expires_at };
     env.storage()
         .instance()
-        .set(&credit_limit_key(&subscriber, &token), &limit);
+        .set(&credit_limit_key(&subscriber, &token), &record);
+
+    // Maintain the merchant → (subscriber, token) secondary index so that
+    // list_credit_limits can enumerate all grants without a full contract scan.
+    // The entry is added on first set and left in place on subsequent updates;
+    // setting limit == 0 is the conventional "revoke" path, which removes it.
+    let index_key = DataKey::MerchantCreditLimits(merchant.clone());
+    let mut index: soroban_sdk::Vec<(Address, Address)> = env
+        .storage()
+        .instance()
+        .get(&index_key)
+        .unwrap_or(soroban_sdk::Vec::new(env));
+
+    if limit == 0 {
+        // Revoke: remove the entry from the index.
+        if let Some(pos) = index
+            .iter()
+            .position(|(s, t)| s == subscriber && t == token)
+        {
+            index.remove(pos as u32);
+        }
+    } else {
+        // Add to index only if not already present.
+        let already_indexed = index
+            .iter()
+            .any(|(s, t)| s == subscriber && t == token);
+        if !already_indexed {
+            index.push_back((subscriber.clone(), token.clone()));
+        }
+    }
+    env.storage().instance().set(&index_key, &index);
 
     Ok(())
 }
@@ -3471,8 +4269,11 @@ pub fn do_set_merchant_max_subs(
     Ok(())
 }
 
-pub fn get_subscriber_credit_limit(env: &Env, subscriber: Address, token: Address) -> i128 {
-    get_subscriber_credit_limit_internal(env, &subscriber, &token)
+pub fn get_subscriber_credit_limit(env: &Env, subscriber: Address, token: Address) -> crate::types::CreditLimitRecord {
+    env.storage()
+        .instance()
+        .get::<_, crate::types::CreditLimitRecord>(&credit_limit_key(&subscriber, &token))
+        .unwrap_or(crate::types::CreditLimitRecord { limit: 0, expires_at: None })
 }
 
 pub fn get_subscriber_exposure(
@@ -3557,14 +4358,15 @@ pub fn do_initiate_transfer(
 ) -> Result<(), Error> {
     from.require_auth();
 
-    let sub = get_subscription(env, subscription_id)?;
+    let mut sub = get_subscription(env, subscription_id)?;
     if sub.subscriber != from {
         return Err(Error::Unauthorized);
     }
     if sub.status == SubscriptionStatus::Cancelled {
         return Err(Error::InvalidStatusTransition);
     }
-    if sub.is_expired(env.ledger().timestamp(), env.ledger().sequence()) {
+    // Expiration guard
+    if emit_subscription_expired_once(env, subscription_id, &mut sub) {
         return Err(Error::SubscriptionExpired);
     }
 
@@ -3572,9 +4374,7 @@ pub fn do_initiate_transfer(
         return Err(Error::InvalidInput);
     }
 
-    if from == to {
-        return Err(Error::InvalidTransferTarget);
-    }
+    validate_transfer_target(env, &from, &to)?;
 
     let intent = crate::types::TransferIntent {
         subscription_id,
@@ -3597,6 +4397,21 @@ pub fn do_initiate_transfer(
         },
     );
 
+    Ok(())
+}
+
+/// Validates that `new_subscriber` is a legal transfer target for `current`.
+///
+/// Rejects self-transfers and blocklisted targets.
+fn validate_transfer_target(
+    env: &Env,
+    current: &Address,
+    new_subscriber: &Address,
+) -> Result<(), Error> {
+    if current == new_subscriber {
+        return Err(Error::InvalidTransferTarget);
+    }
+    crate::blocklist::require_not_blocklisted(env, new_subscriber)?;
     Ok(())
 }
 
@@ -3623,6 +4438,8 @@ pub fn do_accept_transfer(
         return Err(Error::TransferIntentExpired);
     }
 
+    crate::blocklist::require_not_blocklisted(env, &to)?;
+
     let mut sub = get_subscription(env, subscription_id)?;
     
     // Clean up intent
@@ -3632,6 +4449,30 @@ pub fn do_accept_transfer(
     let liability_amount = if sub.status == SubscriptionStatus::Active { sub.amount } else { 0 };
     let additional_liability = safe_add(sub.prepaid_balance, liability_amount)?;
     enforce_credit_limit_for_delta(env, &to, &sub.token, additional_liability)?;
+
+    let counts_toward_active_cap = matches!(
+        sub.status,
+        SubscriptionStatus::Active
+            | SubscriptionStatus::GracePeriod
+            | SubscriptionStatus::InsufficientBalance
+    );
+    if counts_toward_active_cap {
+        let active_count = get_subscriber_active_count(env, &to);
+        let active_cap = get_subscriber_active_cap(env, &to);
+        if active_count >= active_cap {
+            env.events().publish(
+                (Symbol::new(env, "subscriber_cap_reached"), to.clone()),
+                crate::types::SubscriberCapReachedEvent {
+                    subscriber: to.clone(),
+                    active_count,
+                    cap: active_cap,
+                    timestamp: env.ledger().timestamp(),
+                    schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                },
+            );
+            return Err(Error::MaxConcurrentSubscriptionsReached);
+        }
+    }
 
     // Remove from old subscriber's index
     let old_subscriber_key = DataKey::SubscriberSubs(sub.subscriber.clone());
@@ -3653,7 +4494,13 @@ pub fn do_accept_transfer(
     new_ids.push_back(subscription_id);
     env.storage().instance().set(&new_subscriber_key, &new_ids);
 
+    if counts_toward_active_cap {
+        decrement_subscriber_active_count(env, &sub.subscriber);
+        increment_subscriber_active_count(env, &to);
+    }
     sub.subscriber = to.clone();
+    // A transfer to a new subscriber starts with a clean failure history.
+    sub.consecutive_failed_charges = 0;
     write_subscription(env, subscription_id, &sub);
 
     env.events().publish(

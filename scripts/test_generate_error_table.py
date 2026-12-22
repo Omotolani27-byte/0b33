@@ -428,6 +428,82 @@ def test_main_new_variant_without_remediation_flags_warning(tmp_path, capsys):
     assert "Undocumented variants" in updated
 
 
+# ---------------------------------------------------------------------------
+# Tests: undocumented-variant gate (issue #218)
+#
+# A variant in types.rs with no REMEDIATION entry must make the generator
+# exit non-zero, otherwise a new error can be merged undocumented and CI
+# stays green.
+# ---------------------------------------------------------------------------
+
+
+def test_main_exits_1_for_undocumented_variant(tmp_path):
+    """Non-check mode still fails when a variant lacks a REMEDIATION entry."""
+    repo = _make_repo(tmp_path, MINIMAL_TYPES_RS_WITH_NEW, _ERRORS_MD_WITHOUT_SENTINELS, {})
+    rc = main(["--repo-root", str(repo)])
+    assert rc == 1
+
+
+def test_main_check_exits_1_for_undocumented_variant(tmp_path):
+    """--check fails on an undocumented variant even when the file is fresh."""
+    repo = _make_repo(tmp_path, MINIMAL_TYPES_RS_WITH_NEW, _ERRORS_MD_WITHOUT_SENTINELS, {})
+    # Generate the table first so the file is NOT stale; only the
+    # undocumented variant should be the cause of failure.
+    main(["--repo-root", str(repo)])
+    rc = main(["--check", "--repo-root", str(repo)])
+    assert rc == 1
+
+
+def test_main_exits_0_when_all_variants_documented(tmp_path):
+    """Every variant documented => no undocumented failure."""
+    repo = _make_repo(tmp_path, MINIMAL_TYPES_RS, _ERRORS_MD_WITHOUT_SENTINELS, {})
+    assert main(["--repo-root", str(repo)]) == 0
+    assert main(["--check", "--repo-root", str(repo)]) == 0
+
+
+def test_main_undocumented_reports_variant_name(tmp_path, capsys):
+    """The failure message names the offending variant and its code."""
+    repo = _make_repo(tmp_path, MINIMAL_TYPES_RS_WITH_NEW, _ERRORS_MD_WITHOUT_SENTINELS, {})
+    main(["--repo-root", str(repo)])
+    captured = capsys.readouterr()
+    assert "BrandNewVariant" in captured.err
+    assert "9999" in captured.err
+
+
+def test_real_repo_has_no_undocumented_variants():
+    """Every variant in the real types.rs must have remediation prose."""
+    if not MOD.TYPES_RS.exists():
+        pytest.skip("types.rs not found — not in repository")
+    variants = parse_variants(MOD.TYPES_RS)
+    undocumented = [v.name for v in variants if v.name not in REMEDIATION]
+    assert undocumented == [], (
+        "Error variants present in types.rs but missing from the REMEDIATION "
+        f"map in scripts/generate_error_table.py: {undocumented}"
+    )
+
+
+def test_remediation_has_no_stale_entries():
+    """REMEDIATION must not carry entries for variants that no longer exist."""
+    if not MOD.TYPES_RS.exists():
+        pytest.skip("types.rs not found — not in repository")
+    names = {v.name for v in parse_variants(MOD.TYPES_RS)}
+    stale = [k for k in REMEDIATION if k not in names]
+    assert stale == [], (
+        f"REMEDIATION entries with no matching variant in types.rs: {stale}"
+    )
+
+
+def test_category_covers_every_real_variant():
+    """No real variant should fall into the 'Unknown' category bucket."""
+    if not MOD.TYPES_RS.exists():
+        pytest.skip("types.rs not found — not in repository")
+    unknown = [f"{v.name}={v.code}" for v in parse_variants(MOD.TYPES_RS)
+               if _category(v.code) == "Unknown"]
+    assert unknown == [], (
+        f"Variants whose code falls outside every _CATEGORY_RANGES bucket: {unknown}"
+    )
+
+
 def test_main_check_fails_when_new_variant_added(tmp_path):
     """CI must fail when a new variant lands without updating docs."""
     repo = _make_repo(tmp_path, MINIMAL_TYPES_RS, _ERRORS_MD_WITHOUT_SENTINELS, {})
@@ -456,6 +532,90 @@ def test_main_no_variants_found(tmp_path):
     """), _ERRORS_MD_WITHOUT_SENTINELS, {})
     rc = main(["--repo-root", str(repo)])
     assert rc == 2
+
+
+# ---------------------------------------------------------------------------
+# Tests: multi-line variant definitions (issue #789)
+# ---------------------------------------------------------------------------
+
+MULTILINE_TYPES_RS = textwrap.dedent("""\
+    use soroban_sdk::contracterror;
+
+    #[contracterror]
+    #[derive(Clone, Copy, Debug)]
+    #[repr(u32)]
+    pub enum Error {
+        // --- Auth (1000-1099) ---
+        /// Caller does not have the required authorization.
+        /// This doc comment spans multiple lines.
+        Unauthorized
+            = 1001,
+
+        /// Variant with a multi-line attribute block.
+        #[allow(dead_code)]
+        #[deprecated(
+            since = "0.1.0",
+            note = "use something else"
+        )]
+        Forbidden = 1002,
+
+        /// Variant whose fields/braces span several lines.
+        InvalidArgs {
+            field_a: u32,
+            field_b: u32,
+        } = 3005,
+
+        /// Single-line variant for comparison.
+        Underflow = 5004,
+    }
+""")
+
+
+def test_parse_variants_multiline_doc_and_definition(tmp_path):
+    """A variant whose doc comment and definition span several lines."""
+    types_rs = _make_types_rs(tmp_path, MULTILINE_TYPES_RS)
+    by_name = {v.name: v for v in parse_variants(types_rs)}
+    assert "Unauthorized" in by_name
+    v = by_name["Unauthorized"]
+    assert v.code == 1001
+    assert v.category == "Auth"
+    assert "Caller does not have the required authorization." in v.doc
+    assert "This doc comment spans multiple lines." in v.doc
+
+
+def test_parse_variants_multiline_attribute_block(tmp_path):
+    """A variant with a multi-line attribute block before it."""
+    types_rs = _make_types_rs(tmp_path, MULTILINE_TYPES_RS)
+    by_name = {v.name: v for v in parse_variants(types_rs)}
+    assert "Forbidden" in by_name
+    v = by_name["Forbidden"]
+    assert v.code == 1002
+    assert v.category == "Auth"
+    assert "Variant with a multi-line attribute block." in v.doc
+
+
+def test_parse_variants_multiline_fields_braces(tmp_path):
+    """A variant with fields/braces spanning lines."""
+    types_rs = _make_types_rs(tmp_path, MULTILINE_TYPES_RS)
+    by_name = {v.name: v for v in parse_variants(types_rs)}
+    assert "InvalidArgs" in by_name
+    v = by_name["InvalidArgs"]
+    assert v.code == 3005
+    assert v.category == "Invalid Args"
+    assert "Variant whose fields/braces span several lines." in v.doc
+
+
+def test_parse_variants_multiline_mixed_with_single_line(tmp_path):
+    """Single-line variants still parse correctly alongside multi-line ones."""
+    types_rs = _make_types_rs(tmp_path, MULTILINE_TYPES_RS)
+    variants = parse_variants(types_rs)
+    names = {v.name for v in variants}
+    assert names == {"Unauthorized", "Forbidden", "InvalidArgs", "Underflow"}
+    by_name = {v.name: v for v in variants}
+    assert by_name["Underflow"].code == 5004
+    assert by_name["Underflow"].category == "Accounting"
+    codes = [v.code for v in variants]
+    assert codes == sorted(codes)
 
 # ---------------------------------------------------------------------------
 # Run directly (no pytest needed)
