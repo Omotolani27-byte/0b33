@@ -29,11 +29,13 @@ fn test_nonce_consumed_and_admin_rotated_events_emitted() {
 
     client.init(&token_address, &7u32, &admin, &1_000_000i128, &3600u64);
     client.rotate_admin(&admin, &new_admin, &0u64);
+    assert_eq!(client.get_admin(), admin);
+    client.claim_admin_role(&new_admin);
 
     let events = env.events().all();
     assert!(
         events.len() >= 2,
-        "rotate_admin must emit at least two events"
+        "admin transfer initiation and acceptance must emit events"
     );
 
     let admin_rotated: AdminRotatedEvent = FromVal::from_val(

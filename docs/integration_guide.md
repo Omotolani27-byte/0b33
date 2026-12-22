@@ -64,7 +64,7 @@ Key design properties:
 
 | Actor | Description | Authorized Entrypoints |
 |-------|-------------|------------------------|
-| **Admin** | Singleton address set at `init`. Rotatable via `rotate_admin`. | `init`, `set_min_topup`, `rotate_admin`, `recover_stranded_funds`, `batch_charge`, `charge_subscription`, `charge_usage`, `charge_usage_with_reference`, `charge_one_off`, `enable_emergency_stop`, `disable_emergency_stop`, `export_contract_snapshot`, `export_subscription_summary`, `export_subscription_summaries`, `add_accepted_token`, `remove_accepted_token`, `set_billing_retention`, `partial_refund`, `set_oracle_config`, `set_subscriber_credit_limit`, `add_to_blocklist` (global), `remove_from_blocklist` |
+| **Admin** | Singleton address set at `init`. Transfers require proposal and acceptance. | `init`, `set_min_topup`, `rotate_admin`, `propose_admin`, `claim_admin_role`, `cancel_admin_proposal`, `recover_stranded_funds`, `batch_charge`, `charge_subscription`, `charge_usage`, `charge_usage_with_reference`, `charge_one_off`, `enable_emergency_stop`, `disable_emergency_stop`, `export_contract_snapshot`, `export_subscription_summary`, `export_subscription_summaries`, `add_accepted_token`, `remove_accepted_token`, `set_billing_retention`, `partial_refund`, `set_oracle_config`, `set_subscriber_credit_limit`, `add_to_blocklist` (global), `remove_from_blocklist` |
 | **Subscriber** | Owner of a subscription; identified by their Stellar address. Must sign. | `create_subscription`, `create_subscription_with_token`, `create_subscription_from_plan`, `deposit_funds`, `pause_subscription`, `resume_subscription`, `cancel_subscription`, `withdraw_subscriber_funds`, `migrate_subscription_to_plan` |
 | **Merchant** | Recipient of subscription charges. Must sign for merchant actions. | `create_plan_template`, `create_plan_template_with_token`, `update_plan_template`, `set_plan_max_active_subs`, `pause_subscription` (own), `resume_subscription` (own), `cancel_subscription` (own), `withdraw_merchant_funds`, `withdraw_merchant_token_funds`, `merchant_refund`, `pause_merchant`, `unpause_merchant`, `configure_usage_limits`, `add_to_blocklist` (scoped to own subscribers) |
 | **Anyone** | No auth required. | `get_subscription`, `get_subscription_count`, `get_merchant_balance`, `get_merchant_balance_by_token`, `get_plan_template`, `get_plan_max_active_subs`, `get_next_charge_info`, `estimate_topup_for_intervals`, `get_subscriptions_by_merchant`, `get_subscriptions_by_token`, `list_subscriptions_by_subscriber`, `get_cap_info`, `get_sub_statements_offset`, `get_sub_statements_cursor`, `get_admin`, `get_min_topup`, `get_emergency_stop_status`, `list_accepted_tokens`, `is_blocklisted`, `get_blocklist_entry`, `get_subscriber_credit_limit`, `get_subscriber_exposure`, `get_merchant_subscription_count`, `get_merchant_total_earnings`, `get_reconciliation_snapshot` |
@@ -86,7 +86,7 @@ Key design properties:
 | `set_min_topup` | `(admin, min_topup) -> ()` | Admin | Rejects deposits below this threshold. |
 | `get_min_topup` | `() -> i128` | None | |
 | `get_admin` | `() -> Address` | None | |
-| `rotate_admin` | `(current_admin, new_admin) -> ()` | Admin | Emits `AdminRotatedEvent`. Existing subscriptions are unaffected. |
+| `rotate_admin` | `(current_admin, new_admin, nonce) -> ()` | Admin | Creates a pending proposal; the new admin must accept with `claim_admin_role` before the `AdminRotatedEvent` is emitted. |
 | `recover_stranded_funds` | `(admin, recipient, amount, reason) -> ()` | Admin | `reason` is `RecoveryReason`: `AccidentalTransfer`=0, `DeprecatedFlow`=1, `UnreachableSubscriber`=2. |
 | `set_oracle_config` | `(admin, enabled, oracle, max_age_seconds) -> ()` | Admin | When enabled, subscription `amount` is interpreted as quote-currency and converted via oracle price. |
 | `get_oracle_config` | `() -> OracleConfig` | None | |
@@ -387,13 +387,14 @@ Subscriber → migrate_subscription_to_plan(subscriber, sub_id, new_plan_templat
 
 ```
 current_admin → rotate_admin(current_admin, new_admin)
-                → emits AdminRotatedEvent { current_admin, new_admin, timestamp }
-                → current_admin loses privileges immediately
-                → new_admin gains privileges immediately
+                → creates a pending proposal; current_admin remains active
+new_admin → claim_admin_role(new_admin)
+            → emits AdminRotatedEvent { current_admin, new_admin, timestamp }
+            → current_admin loses privileges; new_admin becomes active
                 → existing subscriptions are unaffected
 ```
 
-Update off-chain billing engine config with `new_admin` immediately after.
+Update off-chain billing engine config after `claim_admin_role` succeeds.
 
 ### 9. Emergency Stop Sequence
 
@@ -553,7 +554,7 @@ subscription with `Error::Replay` (1102). Design reference strings to be:
 
 ## Security Notes
 
-1. **Admin key management**: The admin address controls billing execution, emergency stop, fund recovery, and admin rotation. Compromise of the admin key is critical. Rotate immediately on suspicion via `rotate_admin`; monitor `AdminRotatedEvent` on-chain.
+1. **Admin key management**: The admin address controls billing execution, emergency stop, fund recovery, and admin rotation. Compromise of the admin key is critical. Start a transfer via `rotate_admin` and complete it by having the proposed admin call `claim_admin_role`; monitor `AdminRotatedEvent` on-chain.
 
 2. **Replay protection**: Interval charges use `period_index = now / interval_seconds` stored per subscription. Usage charges use a caller-supplied reference string. Both prevent double-charges across retries.
 

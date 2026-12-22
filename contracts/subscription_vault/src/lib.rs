@@ -41,6 +41,8 @@ mod governance;
 mod idempotency;
 #[cfg(any(test, feature = "invariants"))]
 mod invariants;
+#[cfg(test)]
+mod test_admin_transfer_pending;
 mod merchant;
 mod metadata;
 mod nonce;
@@ -816,7 +818,8 @@ impl SubscriptionVault {
         )
     }
 
-    /// Updates the admin address.
+    /// Proposes an admin address; the proposed admin must accept with
+    /// `claim_admin_role` before the stored admin changes.
     pub fn rotate_admin(
         env: Env,
         current_admin: Address,
@@ -826,8 +829,9 @@ impl SubscriptionVault {
         admin::do_rotate_admin(&env, current_admin, new_admin, nonce)
     }
 
-    /// Propose a new admin address. The proposed admin must call `claim_admin_role`
-    /// within 7 days to complete the rotation.
+    /// Propose a new admin address. The proposed admin must call
+    /// `claim_admin_role` within 7 days to complete the rotation. The
+    /// nonce-protected `rotate_admin` entrypoint uses the same acceptance flow.
     pub fn propose_admin(env: Env, current_admin: Address, new_admin: Address) -> Result<(), Error> {
         admin::do_propose_admin(&env, current_admin, new_admin)
     }

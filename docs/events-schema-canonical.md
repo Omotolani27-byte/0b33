@@ -388,7 +388,8 @@ Emitted when admin disables emergency stop via `disable_emergency_stop()`.
 
 **Topic:** `("admin_rotated",)`
 
-Emitted when admin is rotated to a new address via `rotate_admin()`.
+Emitted when the pending admin accepts a transfer initiated through the admin
+or governance rotation flow.
 
 **Fields:**
 

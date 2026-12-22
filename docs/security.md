@@ -73,7 +73,7 @@ While the current architecture rigorously applies the CEI pattern and strict ari
    - *Risk*: `batch_charge` authenticates against the stored admin without an explicit caller parameter, so unauthorized attempts fail at the Soroban host auth layer rather than with a contract `Unauthorized` code.
    - *Future Hardening*: Preserve this intentionally if the API should stay parameterless; otherwise introduce an explicit admin argument and keep it on the shared guard path.
 4. **Admin key operational centralization**:
-   - *Risk*: Admin rotation removes stale access immediately, but the system still depends on one operational control plane.
+   - *Risk*: Admin acceptance removes stale access immediately, but the system still depends on one operational control plane.
    - *Future Hardening*: Multi-sig admin rotation, hardware-backed signing, and incident runbooks for emergency-stop usage.
 
 ---

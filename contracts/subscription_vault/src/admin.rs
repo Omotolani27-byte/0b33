@@ -498,35 +498,12 @@ pub fn do_rotate_admin(
         nonce,
     )?;
 
-    // Disallow self-rotation: rotating to the same address is a no-op that
-    // could mask misconfiguration and wastes a transaction.
-    if new_admin == current_admin {
-        return Err(Error::SelfRotation);
+    validate_admin_target(env, &current_admin, &new_admin)?;
+    if get_admin_proposal(env).is_some() {
+        return Err(Error::ProposalAlreadyExists);
     }
-
-    // Disallow rotating to the contract itself: that would permanently lock
-    // admin privileges since the contract cannot sign transactions.
-    if new_admin == env.current_contract_address() {
-        return Err(Error::InvalidNewAdmin);
-    }
-
     enforce_config_cooldown(env, "Admin")?;
-
-    // Atomic swap: write new admin before emitting the event so any indexer
-    // that reads state on the event sees the already-updated value.
-    write_config(env, &DataKey::Admin, &new_admin);
-
-    env.events().publish(
-        (Symbol::new(env, "admin_rotated"),),
-        AdminRotatedEvent {
-            old_admin: current_admin,
-            new_admin,
-            timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
-        },
-    );
-
-    Ok(())
+    stage_admin_proposal(env, current_admin, new_admin)
 }
 
 pub fn do_recover_stranded_funds(
@@ -756,16 +733,26 @@ fn proposal_key(env: &Env) -> Symbol {
     Symbol::new(env, "admin_proposal")
 }
 
-pub fn do_propose_admin(env: &Env, current_admin: Address, new_admin: Address) -> Result<(), Error> {
-    current_admin.require_auth();
-    let stored = require_admin(env)?;
-    if current_admin != stored {
-        return Err(Error::Unauthorized);
+fn validate_admin_target(
+    env: &Env,
+    current_admin: &Address,
+    new_admin: &Address,
+) -> Result<(), Error> {
+    if new_admin == current_admin {
+        return Err(Error::SelfRotation);
     }
-
-    if new_admin == env.current_contract_address() {
+    if new_admin == &env.current_contract_address() {
         return Err(Error::InvalidNewAdmin);
     }
+    Ok(())
+}
+
+pub(crate) fn stage_admin_proposal(
+    env: &Env,
+    current_admin: Address,
+    new_admin: Address,
+) -> Result<(), Error> {
+    validate_admin_target(env, &current_admin, &new_admin)?;
 
     let storage = env.storage().instance();
     if storage.has(&proposal_key(env)) {
@@ -790,6 +777,16 @@ pub fn do_propose_admin(env: &Env, current_admin: Address, new_admin: Address) -
         },
     );
     Ok(())
+}
+
+pub fn do_propose_admin(env: &Env, current_admin: Address, new_admin: Address) -> Result<(), Error> {
+    current_admin.require_auth();
+    let stored = require_admin(env)?;
+    if current_admin != stored {
+        return Err(Error::Unauthorized);
+    }
+
+    stage_admin_proposal(env, current_admin, new_admin)
 }
 
 pub fn do_claim_admin_role(env: &Env, claimant: Address) -> Result<(), Error> {
@@ -818,9 +815,18 @@ pub fn do_claim_admin_role(env: &Env, claimant: Address) -> Result<(), Error> {
     env.events().publish(
         (Symbol::new(env, "admin_proposal_claimed"),),
         AdminProposalClaimedEvent {
+            old_admin: old_admin.clone(),
+            new_admin: claimant.clone(),
+            timestamp: now,
+        },
+    );
+    env.events().publish(
+        (Symbol::new(env, "admin_rotated"),),
+        AdminRotatedEvent {
             old_admin,
             new_admin: claimant,
             timestamp: now,
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
         },
     );
     Ok(())

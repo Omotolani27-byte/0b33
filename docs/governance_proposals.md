@@ -335,7 +335,8 @@ Target coverage: **≥ 95%** of governance code paths.
    - Deploy with no guardians
    - Admin adds guardians via `add_guardian`
    - Admin submits governance-gated proposals
-   - Existing `rotate_admin`/`set_protocol_fee` continue to work in single-admin mode
+   - `rotate_admin` and governance `RotateAdmin` both require pending-admin acceptance.
+   - `set_protocol_fee` continues to work in single-admin mode.
 4. **Future**: Optional migration to require governance for all privileged ops
 
 ## Rollback
