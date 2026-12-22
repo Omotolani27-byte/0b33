@@ -662,8 +662,9 @@ pub fn do_create_subscription_with_token(
         auto_pause_threshold: 0u32,
     };
 
-    // Allocate ID with overflow / limit guard.
+    // Allocate ID with an overflow guard before persisting the subscription.
     let id: u32 = crate::admin::read_config(env, &DataKey::NextId).unwrap_or(0);
+    let next_id = id.checked_add(1).ok_or(Error::Overflow)?;
 
     if usage_enabled {
         let limits_key = DataKey::UsageLimits(id);
@@ -675,10 +676,6 @@ pub fn do_create_subscription_with_token(
             return Err(Error::UsageLimitsRequired);
         }
     }
-    if id == crate::MAX_SUBSCRIPTION_ID {
-        return Err(Error::SubscriptionLimitReached);
-    }
-    let next_id = id.checked_add(1).ok_or(Error::SubscriptionLimitReached)?;
 
     crate::admin::write_config(env, &DataKey::NextId, &next_id);
     write_subscription(env, id, &sub);

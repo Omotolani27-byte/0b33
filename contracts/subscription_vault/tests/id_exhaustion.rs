@@ -2,19 +2,13 @@
 //!
 //! Seeds `DataKey::NextId` to `u32::MAX - 1` via `env.as_contract` so that
 //! exactly one more allocation succeeds, then asserts that every subsequent
-//! call returns the correct limit error without wrapping the counter.
+//! call returns `Overflow` without wrapping the counter.
 //!
 //! # Errors under test
 //!
 //! | Entry-point | Error at u32::MAX |
 //! |---|---|
-//! | `create_subscription` | `SubscriptionLimitReached` (#6001) |
-//! | `create_subscription_with_token` | `SubscriptionLimitReached` (#6001) |
-//! | `create_subscription_from_plan` | `Overflow` (#1) — no `MAX_SUBSCRIPTION_ID` guard in `do_create_subscription_from_plan` |
-//!
-//! The `from_plan` discrepancy is intentional documentation: the test pins the
-//! current behaviour so a future fix (aligning it to `SubscriptionLimitReached`)
-//! will cause a deliberate test failure rather than a silent regression.
+//! | `create_subscription`, `create_subscription_with_token`, `create_subscription_from_plan` | `Overflow` (#1) |
 
 #![cfg(test)]
 
@@ -98,9 +92,9 @@ fn create_subscription_last_id_succeeds() {
     );
 }
 
-/// After the counter reaches `u32::MAX`, `create_subscription` returns `SubscriptionLimitReached`.
+/// After the counter reaches `u32::MAX`, `create_subscription` returns `Overflow`.
 #[test]
-fn create_subscription_at_max_returns_limit_reached() {
+fn create_subscription_at_max_returns_overflow() {
     let (env, client, _) = setup();
     seed_next_id(&env, &client.address, u32::MAX);
 
@@ -120,7 +114,7 @@ fn create_subscription_at_max_returns_limit_reached() {
         )
         .expect_err("must fail when counter is at u32::MAX");
 
-    assert_eq!(err, Ok(Error::SubscriptionLimitReached));
+    assert_eq!(err, Ok(Error::Overflow));
 }
 
 /// Counter must not change after a failed allocation (no wrap, no increment).
@@ -177,9 +171,9 @@ fn create_subscription_with_token_last_id_succeeds() {
     assert_eq!(read_next_id(&env, &client.address), u32::MAX);
 }
 
-/// After the counter reaches `u32::MAX`, `create_subscription_with_token` returns `SubscriptionLimitReached`.
+/// After the counter reaches `u32::MAX`, `create_subscription_with_token` returns `Overflow`.
 #[test]
-fn create_subscription_with_token_at_max_returns_limit_reached() {
+fn create_subscription_with_token_at_max_returns_overflow() {
     let (env, client, token) = setup();
     seed_next_id(&env, &client.address, u32::MAX);
 
@@ -199,7 +193,7 @@ fn create_subscription_with_token_at_max_returns_limit_reached() {
         )
         .expect_err("must fail when counter is at u32::MAX");
 
-    assert_eq!(err, Ok(Error::SubscriptionLimitReached));
+    assert_eq!(err, Ok(Error::Overflow));
 }
 
 /// Counter must not change after a failed `create_subscription_with_token`.
@@ -245,12 +239,7 @@ fn create_subscription_from_plan_last_id_succeeds() {
     assert_eq!(read_next_id(&env, &client.address), u32::MAX);
 }
 
-/// After the counter reaches `u32::MAX`, `create_subscription_from_plan` returns `Overflow`
-/// (not `SubscriptionLimitReached`) because `do_create_subscription_from_plan` uses
-/// `checked_add(1).ok_or(Error::Overflow)` without a `MAX_SUBSCRIPTION_ID` guard.
-///
-/// This test pins the current behaviour. If the implementation is aligned to return
-/// `SubscriptionLimitReached` in the future, update this assertion accordingly.
+/// After the counter reaches `u32::MAX`, `create_subscription_from_plan` returns `Overflow`.
 #[test]
 fn create_subscription_from_plan_at_max_returns_overflow() {
     let (env, client, _) = setup();
