@@ -57,6 +57,8 @@ mod test_merchant_tags;
 mod test_billing_period_snapshots;
 #[cfg(test)]
 mod test_governance;
+#[cfg(test)]
+mod test_emergency_withdraw;
 mod types;
 mod validation;
 
