@@ -463,7 +463,8 @@ This shared schema allows a single decoder to handle both emergency-stop events.
 
 **Topic:** `("admin_rotated",)`
 
-Emitted when admin is rotated to a new address via `rotate_admin()`.
+Emitted when the pending admin accepts a transfer initiated through the admin
+or governance rotation flow.
 
 **Fields:**
 

@@ -2448,9 +2448,7 @@ pub struct EmergencyStopEvent {
     pub contract_id: Address,
 }
 
-pub type EmergencyStopEnabledEvent = EmergencyStopEvent;
-pub type EmergencyStopDisabledEvent = EmergencyStopEvent;
-
+/// Event emitted after the proposed admin accepts the transfer.
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct AdminRotatedEvent {
@@ -2461,7 +2459,7 @@ pub struct AdminRotatedEvent {
     pub contract_id: Address,
 }
 
-/// Two-step admin proposal stored when `propose_admin` is called.
+/// Two-step admin proposal stored when an admin transfer is initiated.
 ///
 /// The proposal must be claimed by `new_admin` before `expires_at`.
 #[contracttype]

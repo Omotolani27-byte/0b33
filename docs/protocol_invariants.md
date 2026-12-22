@@ -229,18 +229,20 @@ An invalid transition returns `Error::InvalidStatusTransition` (400) without mod
 
 **Property:** Functions designated as admin-only (`set_min_topup`, `rotate_admin`,
 `recover_stranded_funds`, `batch_charge`, emergency controls, oracle/billing maintenance) reject
-any caller that is not the current stored admin. After an admin rotation, the old admin key is
-immediately invalidated.
+any caller that is not the current stored admin. Admin transfer initiation does
+not change the active admin; acceptance atomically activates the proposed admin
+and invalidates the old admin key.
 
 **Enforcement module:** `contracts/subscription_vault/src/lib.rs` — shared admin guard using
-`require_auth()` against the stored admin address. `rotate_admin` replaces the stored address atomically.
+`require_auth()` against the stored admin address. `claim_admin_role` replaces
+the stored address atomically after validating the pending proposal.
 
 **Tests:**
 
 | Test | File | What it proves |
 |------|------|----------------|
 | `test_admin_authorization_matrix_rejects_non_admin_across_protected_entrypoints` | `test_security.rs` | All admin-only routes return `Unauthorized` for non-admin callers |
-| `test_admin_authorization_matrix_rejects_stale_admin_after_rotation` | `test_security.rs` | Old admin key rejected immediately after rotation |
+| `test_admin_authorization_matrix_rejects_stale_admin_after_rotation` | `test_security.rs` | Old admin key rejected after proposal acceptance |
 | `test_rotate_admin_unauthorized` | `test_security.rs` | Non-admin cannot rotate the admin key |
 | `test_pause_subscription_unauthorized_stranger` | `test_security.rs` | Third-party address cannot pause a subscription |
 

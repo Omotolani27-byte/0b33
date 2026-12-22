@@ -12,7 +12,7 @@ and operator entrypoint in `subscription_vault`.
 
 | Role | Description |
 |------|-------------|
-| **Admin** | Full governance. Stored at `DataKey::Admin`. Set at `init`; changed via `rotate_admin`. |
+| **Admin** | Full governance. Stored at `DataKey::Admin`. Set at `init`; changed after a pending transfer is accepted. |
 | **Operator** | Least-privilege billing agent. Stored at `DataKey::Operator`. Set/removed by the admin only. May execute charge operations; has no governance, withdrawal, or config access. |
 
 ## Error semantics
@@ -38,7 +38,7 @@ the host layer when no signature is present.
 | Entrypoint | Authorization model | Non-admin result | Stale admin after rotation | Notes |
 | --- | --- | --- | --- | --- |
 | `set_min_topup` | Explicit `admin` arg must equal stored admin | `Unauthorized` | `Unauthorized` | Centralized via `require_admin_auth` |
-| `rotate_admin` | Current admin must match stored admin | `Unauthorized` | `Unauthorized` | New admin takes effect immediately |
+| `rotate_admin` | Current admin must match stored admin | `Unauthorized` | `Unauthorized` | Creates a pending proposal; new admin must call `claim_admin_role` before the active admin changes |
 | `recover_stranded_funds` | Explicit `admin` arg must equal stored admin | `Unauthorized` | `Unauthorized` | Recovery reason still validated separately |
 | `add_accepted_token` | Explicit `admin` arg must equal stored admin | `Unauthorized` | `Unauthorized` | Token config only |
 | `remove_accepted_token` | Explicit `admin` arg must equal stored admin | `Unauthorized` | `Unauthorized` | Default token removal still rejected as `InvalidInput` |
@@ -146,7 +146,8 @@ admin operation or rotation.
 
 ### Admin rotation and operator continuity
 
-`rotate_admin` does **not** touch `DataKey::Operator`. After rotation:
+`rotate_admin` does **not** touch `DataKey::Operator`. After the pending admin
+accepts:
 - The existing operator continues to function unchanged.
 - The **new admin** can call `set_operator` or `remove_operator` to update it.
 - The **old admin** cannot call `set_operator` or `remove_operator` (returns `Unauthorized`).
@@ -215,11 +216,11 @@ All mutating coupon entrypoints are also blocked during an active emergency stop
 
 ## Rotation and replay notes
 
-- Admin rotation is atomic: once `rotate_admin` succeeds, the old admin loses
-  access to all admin-only routes in the same state version.
+- Admin activation is atomic: once `claim_admin_role` succeeds, the old admin
+  loses access to all admin-only routes in the same state version.
 - Reusing an old auth context after rotation must fail as `Unauthorized` for
   explicit-admin routes and host auth failure for stored-admin routes.
-- `batch_charge` reads the stored admin internally; after rotation, only the
+- `batch_charge` reads the stored admin internally; after acceptance, only the
   new stored admin's signature satisfies the host auth check.
 - `operator_batch_charge` reads the stored operator internally; after
   `remove_operator`, any call fails immediately regardless of the nonce.

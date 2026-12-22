@@ -517,8 +517,8 @@ pub fn do_execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
     // Execute the proposal
     match proposal.kind {
         ProposalKind::RotateAdmin => {
-            crate::admin::write_config(env, &DataKey::Admin, &proposal.target);
-            invalidate_pending_proposals(env);
+            let current_admin = crate::admin::require_admin(env)?;
+            crate::admin::stage_admin_proposal(env, current_admin, proposal.target.clone())?;
         }
         ProposalKind::SetProtocolFee => {
             crate::admin::write_config(env, &DataKey::FeeBps, &proposal.target3);

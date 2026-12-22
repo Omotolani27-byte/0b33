@@ -1166,17 +1166,18 @@ mod admin_rotation_invariants {
     const INTERVAL: u64 = 30 * 24 * 60 * 60; // 30 days
     const PREPAID: i128 = 50_000_000;
 
-    // ── Invariant 1: exactly one canonical admin key ──────────────────────────
+    // ── Invariant 1: only acceptance changes the canonical admin key ──────────
 
     #[test]
     fn rotate_updates_exactly_one_canonical_admin_key() {
-        // DataKey::Admin is the sole source of truth. get_admin() must return
-        // the new address immediately after rotation and never the old one.
+        // DataKey::Admin is the sole source of truth. Initiation leaves the
+        // active admin unchanged; acceptance updates it atomically.
         let te = TestEnv::default();
         let new_admin = Address::generate(&te.env);
 
         assert_eq!(te.client.get_admin(), te.admin);
         te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+        te.client.claim_admin_role(&new_admin);
         assert_eq!(te.client.get_admin(), new_admin);
     }
 
@@ -1214,7 +1215,7 @@ mod admin_rotation_invariants {
         assert_eq!(te.client.get_admin(), te.admin);
     }
 
-    // ── Invariant 2: immediate and complete privilege transfer ────────────────
+    // ── Invariant 2: complete privilege transfer on acceptance ───────────────
 
     #[test]
     fn old_admin_loses_all_admin_only_privileges_after_rotation() {
@@ -1223,6 +1224,7 @@ mod admin_rotation_invariants {
         let other = Address::generate(&te.env);
 
         te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+        te.client.claim_admin_role(&new_admin);
 
         // set_min_topup requires explicit admin address check.
         assert_eq!(
@@ -1246,11 +1248,12 @@ mod admin_rotation_invariants {
     }
 
     #[test]
-    fn new_admin_gains_all_admin_only_privileges_immediately() {
+    fn new_admin_gains_admin_only_privileges_after_acceptance() {
         let te = TestEnv::default();
         let new_admin = Address::generate(&te.env);
 
         te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+        te.client.claim_admin_role(&new_admin);
 
         te.client.set_min_topup(&new_admin, &3_000_000i128);
         assert_eq!(te.client.get_min_topup(), 3_000_000i128);
@@ -1264,7 +1267,7 @@ mod admin_rotation_invariants {
         assert!(!te.client.get_emergency_stop_status());
     }
 
-    // ── Invariant 3: AdminRotatedEvent carries correct payload ────────────────
+    // ── Invariant 3: acceptance emits AdminRotatedEvent ───────────────────────
 
     #[test]
     fn rotate_admin_emits_event_with_correct_old_admin_new_admin_and_timestamp() {
@@ -1276,9 +1279,9 @@ mod admin_rotation_invariants {
         te.env.ledger().with_mut(|li| li.timestamp = expected_ts);
 
         te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+        te.client.claim_admin_role(&new_admin);
 
-        // admin_rotated is the last event emitted in the call
-        // (nonce_consumed comes first from check_and_advance).
+        // admin_rotated is emitted when the pending admin accepts.
         let events = te.env.events().all();
         let last = events.last().expect("no events emitted after rotate_admin");
         let payload: AdminRotatedEvent = last.2.into_val(&te.env);
@@ -1314,8 +1317,9 @@ mod admin_rotation_invariants {
             fixtures::create_subscription(&te.env, &te.client, SubscriptionStatus::Active);
         let before = te.client.get_subscription(&id);
 
-        te.client
-            .rotate_admin(&te.admin, &Address::generate(&te.env), &0u64);
+        let new_admin = Address::generate(&te.env);
+        te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+        te.client.claim_admin_role(&new_admin);
 
         let after = te.client.get_subscription(&id);
         assert_eq!(before.subscriber, after.subscriber);
@@ -1330,7 +1334,7 @@ mod admin_rotation_invariants {
     #[test]
     fn new_admin_can_batch_charge_subscriptions_pending_before_rotation() {
         // batch_charge uses require_stored_admin_auth (reads admin from storage).
-        // After rotation the new admin is stored so the call succeeds. This ensures
+        // After acceptance the new admin is stored so the call succeeds. This ensures
         // that pending charges are never dropped or locked by an admin rotation.
         let te = TestEnv::default();
         te.env.ledger().with_mut(|li| li.timestamp = T0);
@@ -1346,6 +1350,7 @@ mod admin_rotation_invariants {
 
         let new_admin = Address::generate(&te.env);
         te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+        te.client.claim_admin_role(&new_admin);
 
         let ids = Vec::from_array(&te.env, [id]);
         let results = te.client.batch_charge(&ids, &0u64);
@@ -1365,6 +1370,7 @@ mod admin_rotation_invariants {
 
         let new_admin = Address::generate(&te.env);
         te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+        te.client.claim_admin_role(&new_admin);
         assert_eq!(te.client.get_admin(), new_admin);
     }
 
@@ -1377,6 +1383,7 @@ mod admin_rotation_invariants {
 
         let new_admin = Address::generate(&te.env);
         te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+        te.client.claim_admin_role(&new_admin);
 
         te.env.ledger().with_mut(|li| {
             li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS

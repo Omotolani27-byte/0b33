@@ -2083,6 +2083,8 @@ fn test_rotate_admin() {
     let test_env = TestEnv::default();
     let new_admin = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    assert_eq!(test_env.client.get_admin(), test_env.admin);
+    test_env.client.claim_admin_role(&new_admin);
     assert_eq!(test_env.client.get_admin(), new_admin);
 }
 
@@ -6943,6 +6945,7 @@ fn test_rotate_admin_successful() {
     let test_env = TestEnv::default();
     let new_admin = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
     assert_eq!(test_env.client.get_admin(), new_admin);
 }
 
@@ -6973,13 +6976,14 @@ fn test_rotate_admin_to_contract_address_rejected() {
     assert_eq!(result, Err(Ok(Error::InvalidNewAdmin)));
 }
 
-// -- Immediate revocation / grant ---------------------------------------------
+// -- Pending admin acceptance / privilege transfer ---------------------------
 
 #[test]
 fn test_old_admin_loses_access_after_rotation() {
     let test_env = TestEnv::default();
     let new_admin = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
     // Old admin can no longer call set_min_topup.
     let result = test_env.client.try_set_min_topup(&test_env.admin, &2_000_000i128);
     assert_eq!(result, Err(Ok(Error::Forbidden)));
@@ -6990,7 +6994,7 @@ fn test_new_admin_gains_access_after_rotation() {
     let test_env = TestEnv::default();
     let new_admin = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
-    // New admin can immediately call set_min_topup.
+    test_env.client.claim_admin_role(&new_admin);
     test_env.client.set_min_topup(&new_admin, &2_000_000i128);
     assert_eq!(test_env.client.get_min_topup(), 2_000_000i128);
 }
@@ -7009,6 +7013,7 @@ fn test_set_min_topup_unauthorized_after_rotation() {
     let new_admin = Address::generate(&test_env.env);
     let stranger = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
     assert_eq!(
         test_env.client.try_set_min_topup(&test_env.admin, &2_000_000i128),
         Err(Ok(Error::Forbidden))
@@ -7041,6 +7046,7 @@ fn test_recover_stranded_funds_unauthorized_after_rotation() {
     let new_admin = Address::generate(&test_env.env);
     let recipient = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
     assert_eq!(
         test_env.client.try_recover_stranded_funds(
             &test_env.admin,
@@ -7082,6 +7088,7 @@ fn test_admin_rotation_affects_recovery_operations() {
     );
 
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
 
     // Old admin blocked after rotation.
     assert_eq!(
@@ -7118,6 +7125,7 @@ fn test_all_admin_operations_after_rotation() {
         .mint(&test_env.client.address, &1_000_000i128);
 
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
 
     test_env.client.set_min_topup(&new_admin, &3_000_000i128);
     test_env.stellar_token_client().mint(&test_env.client.address, &2_000_000);
@@ -7133,6 +7141,7 @@ fn test_all_admin_operations_after_rotation() {
         li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
     });
     test_env.client.rotate_admin(&new_admin, &next_admin, &0u64);
+    test_env.client.claim_admin_role(&next_admin);
     assert_eq!(test_env.client.get_admin(), next_admin);
 }
 
@@ -7144,14 +7153,17 @@ fn test_multiple_admin_rotations() {
     let admin_d = Address::generate(&test_env.env);
 
     test_env.client.rotate_admin(&test_env.admin, &admin_b, &0u64);
+    test_env.client.claim_admin_role(&admin_b);
     test_env.env.ledger().with_mut(|li| {
         li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
     });
     test_env.client.rotate_admin(&admin_b, &admin_c, &0u64);
+    test_env.client.claim_admin_role(&admin_c);
     test_env.env.ledger().with_mut(|li| {
         li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
     });
     test_env.client.rotate_admin(&admin_c, &admin_d, &0u64);
+    test_env.client.claim_admin_role(&admin_d);
 
     assert_eq!(test_env.client.get_admin(), admin_d);
 
@@ -7171,6 +7183,7 @@ fn test_admin_cannot_be_rotated_by_previous_admin() {
     let admin3 = Address::generate(&test_env.env);
 
     test_env.client.rotate_admin(&test_env.admin, &admin2, &0u64);
+    test_env.client.claim_admin_role(&admin2);
 
     // admin1 cannot rotate again.
     let result = test_env.client.try_rotate_admin(&test_env.admin, &admin3, &1u64);
@@ -7198,6 +7211,7 @@ fn test_admin_rotation_does_not_affect_subscriptions() {
 
     let new_admin = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
 
     let after = test_env.client.get_subscription(&id);
     assert_eq!(before.subscriber, after.subscriber);
@@ -7220,6 +7234,7 @@ fn test_admin_rotation_with_subscriptions_active() {
 
     let new_admin = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
 
     // Subscription state preserved.
     assert_eq!(
@@ -7267,6 +7282,7 @@ fn test_admin_rotation_access_control_comprehensive() {
         li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
     });
     test_env.client.rotate_admin(&test_env.admin, &admin2, &0u64);
+    test_env.client.claim_admin_role(&admin2);
     test_env.env.ledger().with_mut(|li| {
         li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
     });
@@ -7285,6 +7301,7 @@ fn test_admin_rotation_access_control_comprehensive() {
         li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
     });
     test_env.client.rotate_admin(&admin2, &admin3, &0u64);
+    test_env.client.claim_admin_role(&admin3);
     test_env.env.ledger().with_mut(|li| {
         li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
     });
@@ -7434,6 +7451,7 @@ fn test_admin_authorization_matrix_rejects_stale_admin_after_rotation() {
         li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
     });
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
 
     assert_eq!(
         test_env.client.try_set_min_topup(&test_env.admin, &2_000_000i128),
@@ -7543,6 +7561,7 @@ fn test_get_admin_before_and_after_rotation() {
 
     let admin2 = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &admin2, &0u64);
+    test_env.client.claim_admin_role(&admin2);
     assert_eq!(test_env.client.get_admin(), admin2);
 
     test_env.env.ledger().with_mut(|li| {
@@ -7550,6 +7569,7 @@ fn test_get_admin_before_and_after_rotation() {
     });
     let admin3 = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&admin2, &admin3, &0u64);
+    test_env.client.claim_admin_role(&admin3);
     assert_eq!(test_env.client.get_admin(), admin3);
 }
 
@@ -7558,6 +7578,7 @@ fn test_admin_rotation_event_emission() {
     let test_env = TestEnv::default();
     let new_admin = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
 
     // Verify at least one event was emitted during the rotation call.
     // The Soroban test harness records all events; we just confirm the list is non-empty.
@@ -7586,6 +7607,7 @@ fn test_batch_charge_uses_stored_admin_after_rotation() {
 
     let new_admin = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
 
     // After rotation the stored admin is new_admin; batch_charge should succeed.
     let ids = Vec::from_array(&test_env.env, [id]);
@@ -7611,6 +7633,7 @@ fn test_batch_charge_allowed_for_new_admin_after_rotation() {
 
     let new_admin = Address::generate(&test_env.env);
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
 
     let ids = Vec::from_array(&test_env.env, [id]);
     let results = test_env.client.batch_charge(&ids, &0u64);
@@ -7629,6 +7652,7 @@ fn test_rotate_admin_allowed_during_emergency_stop() {
     let new_admin = Address::generate(&test_env.env);
     // rotate_admin itself is not gated by emergency stop.
     test_env.client.rotate_admin(&test_env.admin, &new_admin, &0u64);
+    test_env.client.claim_admin_role(&new_admin);
     assert_eq!(test_env.client.get_admin(), new_admin);
 
     // New admin can disable the emergency stop.
