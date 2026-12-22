@@ -63,3 +63,21 @@ fn test_double_finalize_is_rejected() {
     let result = te.client.try_finalize_emergency_withdraw(&id, &subscriber);
     assert_eq!(result, Err(Ok(Error::EmergencyWithdrawNotRequested)));
 }
+
+#[test]
+fn test_re_request_does_not_reset_cooldown() {
+    let te = TestEnv::default();
+    let (id, subscriber, _) =
+        create_test_subscription(&te.env, &te.client, SubscriptionStatus::Paused);
+    seed_balance(&te.env, &te.client, id, 1_000_000);
+
+    te.client.request_emergency_withdraw(&id, &subscriber);
+    te.jump(72 * 60 * 60 + 1);
+
+    let result = te.client.try_request_emergency_withdraw(&id, &subscriber);
+    assert_eq!(result, Err(Ok(Error::EmergencyWithdrawCooldownActive)));
+
+    te.client.finalize_emergency_withdraw(&id, &subscriber);
+    let sub = te.client.get_subscription(&id);
+    assert_eq!(sub.prepaid_balance, 0);
+}

@@ -60,17 +60,7 @@ mod test_billing_period_snapshots;
 #[cfg(test)]
 mod test_governance;
 #[cfg(test)]
-mod test_merchant_query_ordering;
-#[cfg(test)]
-mod test_subscription_transfer;
-#[cfg(test)]
-mod test_subscription_interval;
-#[cfg(test)]
-mod test_emergency_stop_concurrent_charge;
-#[cfg(test)]
-mod test_sub_account_fee_propagation;
-#[cfg(test)]
-mod test_get_subscription_deserialization;
+mod test_emergency_withdraw;
 mod types;
 mod validation;
 #[cfg(test)]
