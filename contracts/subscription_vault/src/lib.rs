@@ -801,7 +801,7 @@ pub mod operator {
 
 /// Metadata: per-subscription key-value annotations.
 pub use metadata::*;
-pub use subscription::compute_cancel_refund;
+pub use subscription::{compute_cancel_refund, compute_cancel_refund_after_fee};
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
 pub use blocklist::{BlocklistAddedEvent, BlocklistEntry, BlocklistRemovedEvent};
@@ -869,7 +869,8 @@ pub use types::{
     SubscriptionAutoPausedEvent, SubscriptionChargeFailedEvent, SubscriptionChargedEvent,
     SubscriptionCreatedEvent, SubscriptionExpiredEvent,
     SubscriptionMigratedEvent, SubscriptionPausedEvent, SubscriptionRecoveryReadyEvent,
-    SubscriptionResumedEvent, SubscriptionStatus, SubscriptionSummary, SubscriptionTransferredEvent,
+    SubscriptionResumedEvent, SubscriptionStatus, SubscriptionStatusChangedEvent,
+    SubscriptionSummary, SubscriptionTransferredEvent,
     SubscriptionsTokenPage,
     TagAllowlistUpdatedEvent, TransferIntent, TransferIntentCreatedEvent, TransferVetoedEvent,
     TokenEarnings, TokenLiabilities, TokenReconciliationSnapshot, UsageChargeResult, UsageLimits,
@@ -888,6 +889,7 @@ pub use types::{
     SUBSCRIPTION_AUTO_PAUSED_EVENT_SCHEMA_VERSION,
     SUBSCRIPTION_CHARGED_EVENT_SCHEMA_VERSION, SUBSCRIPTION_CHARGE_FAILED_EVENT_SCHEMA_VERSION,
     SUBSCRIPTION_EXPIRED_EVENT_SCHEMA_VERSION, SUBSCRIPTION_PAUSED_EVENT_SCHEMA_VERSION,
+    SUBSCRIPTION_STATUS_CHANGED_EVENT_SCHEMA_VERSION,
     CreditLimitEntry, CreditLimitRecord,
     PauseInitiatorRole,
 };

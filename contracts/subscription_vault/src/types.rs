@@ -36,6 +36,7 @@ pub const LIFETIME_CAP_REACHED_EVENT_SCHEMA_VERSION: u32 = 4;
 pub const PROTOCOL_FEE_CHARGED_EVENT_SCHEMA_VERSION: u32 = 4;
 pub const FEE_CONVERTED_EVENT_SCHEMA_VERSION: u32 = 4;
 pub const SUBSCRIPTION_AUTO_PAUSED_EVENT_SCHEMA_VERSION: u32 = 4;
+pub const SUBSCRIPTION_STATUS_CHANGED_EVENT_SCHEMA_VERSION: u32 = 1;
 pub const SUBSCRIPTION_AUTO_CANCELLED_EVENT_SCHEMA_VERSION: u32 = 4;
 pub const MAX_CONSECUTIVE_FAILURES_UPDATED_EVENT_SCHEMA_VERSION: u32 = 4;
 /// Schema version for [`SubscriptionPausedEvent`].
@@ -3652,6 +3653,19 @@ pub struct SubscriptionAutoPausedEvent {
     pub subscription_id: u32,
     pub consecutive_failures: u32,
     pub threshold: u32,
+    pub timestamp: u64,
+    pub schema_version: u32,
+    pub batch_nonce: Option<u64>,
+    pub contract_id: Address,
+}
+
+/// Emitted whenever charge logic changes a subscription's status.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct SubscriptionStatusChangedEvent {
+    pub subscription_id: u32,
+    pub previous_status: SubscriptionStatus,
+    pub new_status: SubscriptionStatus,
     pub timestamp: u64,
     pub schema_version: u32,
     pub batch_nonce: Option<u64>,
