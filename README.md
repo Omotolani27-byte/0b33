@@ -147,8 +147,9 @@ This produces the WASM under `target/` for deployment to Stellar (e.g. testnet/m
 
 ### 6. Install Git hooks
 
-Set up the repository pre-commit hook to enforce code formatting and linting
-on staged files before every commit:
+Set up the repository pre-commit hook to enforce formatting and linting for
+staged Rust files, and dependency policy for staged Cargo manifests/lockfiles
+or `deny.toml` changes:
 
 ```bash
 ./scripts/install_git_hooks.sh
@@ -165,6 +166,7 @@ After installation, every `git commit` automatically runs:
 |-------|---------|-------|
 | Formatting | `cargo fmt --check` | staged `.rs` files only |
 | Linting | `cargo clippy --all-targets -- -D warnings` | full workspace |
+| Dependency policy | `cargo deny check` | when Cargo manifests/lockfile or `deny.toml` are staged |
 
 **Bypass options:**
 
@@ -195,6 +197,7 @@ SKIP_PRE_COMMIT=1 git commit        # env-var bypass, prints a warning to stderr
 | Install Git hooks | `./scripts/install_git_hooks.sh` |
 | Verify hook installation | `./scripts/install_git_hooks.sh --check` |
 | One-command local deploy | `./scripts/deploy_local.sh` |
+| Optional Stellar testnet integration | `RUN_STELLAR_TESTNET_INTEGRATION=1 ./scripts/testnet_integration.sh` |
 | Run with Soroban CLI (e.g. testnet) | See [Stellar docs](https://developers.stellar.org/docs/tools/soroban-cli) for `soroban contract deploy` and `invoke`. |
 
 ### One-command local deployment
@@ -215,6 +218,20 @@ building the contract, starting a local Soroban network (via Docker
 The script creates three test identities (`admin`, `subscriber`, `merchant`),
 wraps the native Stellar asset as a test token, and validates the deployment
 by creating, funding, and charging a subscription.
+
+The testnet integration script is intentionally opt-in because it creates
+testnet accounts and submits transactions. It creates fresh CLI identities,
+funds them through Friendbot, deploys and initializes a fresh vault using the
+testnet native-asset contract, then creates, funds, charges, withdraws, and
+cancels a subscription. Install the Stellar CLI and the
+`wasm32-unknown-unknown` Rust target first. The generated identities remain in
+the local CLI keystore, and the deployed testnet contract remains on-chain.
+
+```bash
+# Default execution is a no-op; network operations require explicit opt-in.
+./scripts/testnet_integration.sh
+RUN_STELLAR_TESTNET_INTEGRATION=1 ./scripts/testnet_integration.sh
+```
 
 ### Error table generation
 
