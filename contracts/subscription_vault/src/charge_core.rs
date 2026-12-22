@@ -121,6 +121,36 @@ fn charge_fail(
     err
 }
 
+/// Apply a charge-path status transition and emit the corresponding event.
+pub(crate) fn transition_with_event(
+    env: &Env,
+    subscription_id: u32,
+    status: &mut SubscriptionStatus,
+    next: SubscriptionStatus,
+    timestamp: u64,
+) -> Result<(), Error> {
+    let previous_status = status.clone();
+    transition_to(status, next)?;
+    if *status != previous_status {
+        env.events().publish(
+            (
+                Symbol::new(env, "subscription_status_changed"),
+                subscription_id,
+            ),
+            crate::types::SubscriptionStatusChangedEvent {
+                subscription_id,
+                previous_status,
+                new_status: status.clone(),
+                timestamp,
+                schema_version: crate::types::SUBSCRIPTION_STATUS_CHANGED_EVENT_SCHEMA_VERSION,
+                batch_nonce: crate::admin::current_batch_nonce(env),
+                contract_id: env.current_contract_address(),
+            },
+        );
+    }
+    Ok(())
+}
+
 /// Result of a fee-token conversion attempt.
 struct FeeConversion {
     /// Converted fee amount in the target token. Equals `original` when no
@@ -215,6 +245,99 @@ fn convert_fee(
             rate: 0,
         },
     }
+}
+
+/// Credit protocol fees accrued during the current interval before cancellation.
+///
+/// The returned source-token amount is deducted from the subscriber's refund.
+/// Paused time is excluded, matching the interval charge calculation.
+pub(crate) fn collect_unbilled_interval_fee(
+    env: &Env,
+    subscription_id: u32,
+    sub: &crate::types::Subscription,
+    now: u64,
+) -> Result<i128, Error> {
+    if sub.prepaid_balance < 0 {
+        return Err(Error::Underflow);
+    }
+    let fee_bps = crate::merchant::get_merchant_fee_override_bps(env, &sub.merchant)
+        .unwrap_or_else(|| crate::admin::get_protocol_fee_bps(env));
+    let Some(treasury) = crate::admin::get_treasury(env) else {
+        return Ok(0);
+    };
+    if fee_bps == 0 || sub.interval_seconds == 0 {
+        return Ok(0);
+    }
+    let base_fee = (safe_mul(sub.amount, fee_bps as i128)? / 10_000).max(1);
+    let paused_duration = env
+        .storage()
+        .persistent()
+        .get::<_, u64>(&DataKey::PausedDuration(subscription_id))
+        .unwrap_or(0);
+    let paused_now = env
+        .storage()
+        .persistent()
+        .get::<_, u64>(&DataKey::PauseStart(subscription_id))
+        .map(|pause_start| now.saturating_sub(pause_start))
+        .unwrap_or(0);
+    let paused_duration = paused_duration
+        .checked_add(paused_now)
+        .ok_or(Error::Overflow)?;
+    let active_seconds = now
+        .saturating_sub(sub.last_payment_timestamp)
+        .saturating_sub(paused_duration)
+        .min(sub.interval_seconds);
+    let fee_amount = calculate_fee_for_active_seconds(
+        base_fee,
+        sub.interval_seconds,
+        active_seconds,
+    )?
+    .min(sub.prepaid_balance);
+    if fee_amount == 0 {
+        return Ok(0);
+    }
+
+    let conversion = convert_fee(env, &sub.merchant, &sub.token, fee_amount, None);
+    let fee_token = conversion.target_token.as_ref().unwrap_or(&sub.token);
+    crate::merchant::credit_merchant_balance_for_token(
+        env,
+        &treasury,
+        fee_token,
+        conversion.effective_amount,
+        BillingChargeKind::Interval,
+    )?;
+    env.events().publish(
+        (Symbol::new(env, "protocol_fee_charged"), subscription_id),
+        crate::types::ProtocolFeeChargedEvent {
+            subscription_id,
+            merchant: sub.merchant.clone(),
+            token: sub.token.clone(),
+            fee_amount,
+            treasury: treasury.clone(),
+            timestamp: now,
+            schema_version: crate::types::PROTOCOL_FEE_CHARGED_EVENT_SCHEMA_VERSION,
+            batch_nonce: crate::admin::current_batch_nonce(env),
+            contract_id: env.current_contract_address(),
+        },
+    );
+    if let Some(target_token) = conversion.target_token {
+        env.events().publish(
+            (Symbol::new(env, "fee_converted"), subscription_id),
+            crate::types::FeeConvertedEvent {
+                subscription_id,
+                source_token: sub.token.clone(),
+                target_token,
+                original_fee_amount: fee_amount,
+                converted_fee_amount: conversion.effective_amount,
+                rate: conversion.rate,
+                timestamp: now,
+                batch_nonce: crate::admin::current_batch_nonce(env),
+                schema_version: crate::types::FEE_CONVERTED_EVENT_SCHEMA_VERSION,
+                contract_id: env.current_contract_address(),
+            },
+        );
+    }
+    Ok(fee_amount)
 }
 
 /// Performs a single interval-based charge with optional replay protection.
@@ -506,7 +629,13 @@ pub fn charge_one_with_subscription(
     if let Some(cap) = sub.lifetime_cap {
         if crate::subscription::lifetime_cap_reached(cap, sub.lifetime_charged) {
             if sub.status != SubscriptionStatus::Cancelled {
-                transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+                transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::Cancelled,
+                    now,
+                )?;
                 write_subscription(env, subscription_id, &sub);
                 env.events().publish(
                     (Symbol::new(env, "lifetime_cap_reached"), subscription_id),
@@ -529,8 +658,19 @@ pub fn charge_one_with_subscription(
     if let Some(cancel_at) = sub.cancel_at {
         if now >= cancel_at {
             if sub.status != SubscriptionStatus::Cancelled {
-                transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
-                let refund_amount = sub.prepaid_balance;
+                transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::Cancelled,
+                    now,
+                )?;
+                let earned_fee = collect_unbilled_interval_fee(env, subscription_id, &sub, now)?;
+                let refund_amount =
+                    crate::subscription::compute_cancel_refund_after_fee(
+                        sub.prepaid_balance,
+                        earned_fee,
+                    );
                 sub.prepaid_balance = 0;
                 sub.cancel_at = None;
                 let token_addr = sub.token.clone();
@@ -714,7 +854,13 @@ pub fn charge_one_with_subscription(
         if remaining == 0 || charge_amount > remaining {
             // Cap already exhausted or this charge would exceed it: cancel without
             // moving funds and return an explicit terminal error.
-            transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+            transition_with_event(
+                env,
+                subscription_id,
+                &mut sub.status,
+                SubscriptionStatus::Cancelled,
+                now,
+            )?;
             write_subscription(env, subscription_id, &sub);
 
             env.events().publish(
@@ -917,7 +1063,13 @@ pub fn charge_one_with_subscription(
             if sub.status == SubscriptionStatus::GracePeriod
                 || sub.status == SubscriptionStatus::InsufficientBalance
             {
-                transition_to(&mut sub.status, SubscriptionStatus::Active)?;
+                transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::Active,
+                    now,
+                )?;
                 sub.grace_start_timestamp = None;
             }
 
@@ -934,7 +1086,13 @@ pub fn charge_one_with_subscription(
                 .unwrap_or(false);
 
             if cap_reached {
-                transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+                transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::Cancelled,
+                    now,
+                )?;
             }
 
             write_subscription(env, subscription_id, &sub);
@@ -1070,7 +1228,13 @@ pub fn charge_one_with_subscription(
                     let grace_expires = grace_start.saturating_add(grace_duration);
                     if grace_duration == 0 || now >= grace_expires {
                         // Grace window closed — move to InsufficientBalance
-                        transition_to(&mut sub.status, SubscriptionStatus::InsufficientBalance)?;
+                        transition_with_event(
+                            env,
+                            subscription_id,
+                            &mut sub.status,
+                            SubscriptionStatus::InsufficientBalance,
+                            now,
+                        )?;
                     }
                     // else: stay in GracePeriod, keep clock unchanged
                 } else {
@@ -1080,11 +1244,23 @@ pub fn charge_one_with_subscription(
                 }
             } else if grace_duration > 0 {
                 // First underfunded charge — enter GracePeriod and start the clock
-                transition_to(&mut sub.status, SubscriptionStatus::GracePeriod)?;
+                transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::GracePeriod,
+                    now,
+                )?;
                 sub.grace_start_timestamp = Some(now);
             } else {
                 // No grace period configured — go straight to InsufficientBalance
-                transition_to(&mut sub.status, SubscriptionStatus::InsufficientBalance)?;
+                transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::InsufficientBalance,
+                    now,
+                )?;
                 sub.grace_start_timestamp = None;
             }
 
@@ -1103,7 +1279,13 @@ pub fn charge_one_with_subscription(
                 && sub.status != SubscriptionStatus::Cancelled;
 
             if auto_cancelled {
-                transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+                transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::Cancelled,
+                    now,
+                )?;
             }
 
             write_subscription(env, subscription_id, &sub);
@@ -1182,7 +1364,15 @@ pub fn charge_one_with_subscription(
                 if failures >= threshold {
                     // Reuse the in-memory subscription rather than re-reading storage.
                     if sub.status == SubscriptionStatus::InsufficientBalance {
-                        if transition_to(&mut sub.status, SubscriptionStatus::Paused).is_ok() {
+                        if transition_with_event(
+                            env,
+                            subscription_id,
+                            &mut sub.status,
+                            SubscriptionStatus::Paused,
+                            now,
+                        )
+                        .is_ok()
+                        {
                             crate::subscription::write_subscription(env, subscription_id, &sub);
                             env.storage().instance().remove(&counter_key);
                             env.events().publish(
@@ -1227,7 +1417,13 @@ fn emit_subscription_expired_once(
     now: u64,
 ) -> Result<(), Error> {
     if sub.status != SubscriptionStatus::Expired {
-        transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
+        transition_with_event(
+            env,
+            subscription_id,
+            &mut sub.status,
+            SubscriptionStatus::Expired,
+            now,
+        )?;
         write_subscription(env, subscription_id, sub);
         env.events().publish(
             (Symbol::new(env, "subscription_expired"), subscription_id),
@@ -1349,7 +1545,13 @@ pub fn charge_usage_one(
     if let Some(cap) = sub.lifetime_cap {
         if crate::subscription::lifetime_cap_reached(cap, sub.lifetime_charged) {
             if sub.status != SubscriptionStatus::Cancelled {
-                transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+                transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::Cancelled,
+                    now,
+                )?;
                 write_subscription(env, subscription_id, &sub);
                 env.events().publish(
                     (Symbol::new(env, "lifetime_cap_reached"), subscription_id),
@@ -1624,7 +1826,13 @@ pub fn charge_usage_one(
     let pending_lifetime = safe_add(sub.lifetime_charged, usage_amount)?;
     if let Some(cap) = sub.lifetime_cap {
         if pending_lifetime > cap {
-            transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+            transition_with_event(
+                env,
+                subscription_id,
+                &mut sub.status,
+                SubscriptionStatus::Cancelled,
+                now,
+            )?;
             write_subscription(env, subscription_id, &sub);
             env.events().publish(
                 (Symbol::new(env, "lifetime_cap_reached"), subscription_id),
@@ -1750,10 +1958,22 @@ pub fn charge_usage_one(
                 .unwrap_or(false);
 
             if cap_reached {
-                transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+                transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::Cancelled,
+                    now,
+                )?;
             } else if new_balance == 0 {
                 // Without a cap hit, zero remaining prepaid means underfunded for future usage.
-                transition_to(&mut sub.status, SubscriptionStatus::InsufficientBalance)?;
+                transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::InsufficientBalance,
+                    now,
+                )?;
             }
 
             write_subscription(env, subscription_id, &sub);
@@ -1866,7 +2086,13 @@ pub fn charge_usage_one(
             Ok(UsageChargeResult::Charged)
         }
         Err(_) => {
-            transition_to(&mut sub.status, SubscriptionStatus::InsufficientBalance)?;
+            transition_with_event(
+                env,
+                subscription_id,
+                &mut sub.status,
+                SubscriptionStatus::InsufficientBalance,
+                now,
+            )?;
             write_subscription(env, subscription_id, &sub);
 
             env.events().publish(

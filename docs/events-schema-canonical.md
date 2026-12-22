@@ -312,6 +312,27 @@ Emitted when a subscription is cancelled via `cancel_subscription()`. Terminal s
 
 ---
 
+### SubscriptionStatusChangedEvent
+
+**Topic:** `("subscription_status_changed", subscription_id)`
+
+Emitted on each successful status transition performed by charge logic,
+including entering or leaving grace period, charge-triggered
+pause/cancellation, and expiration. A single charge may emit multiple events
+if it causes multiple transitions.
+
+**Fields:**
+
+- `subscription_id`: u32
+- `previous_status`: SubscriptionStatus
+- `new_status`: SubscriptionStatus
+- `timestamp`: u64
+- `schema_version`: u32
+- `batch_nonce`: Option<u64> — present when emitted by a batch charge
+- `contract_id`: Address
+
+---
+
 ### SubscriptionExpiredEvent
 
 **Topic:** `("subscription_expired", subscription_id)`

@@ -1273,14 +1273,15 @@ pub fn do_cancel_subscription(
     apply_cancellation(env, subscription_id, sub, authorizer)
 }
 
-/// Returns the token amount to place into cancellation escrow for a subscription
-/// with the given `prepaid_balance`.
-///
-/// The refund is exactly the full prepaid balance — no fee, no deduction. Extracted
-/// as a pure function so the kani harness can prove the bound without Soroban host
-/// dependencies.
+/// Returns the full prepaid balance for the legacy no-fee calculation.
 pub fn compute_cancel_refund(prepaid_balance: i128) -> i128 {
-    prepaid_balance
+    compute_cancel_refund_after_fee(prepaid_balance, 0)
+}
+
+/// Returns the cancellation refund after deducting the fee already earned
+/// during the current billing interval.
+pub fn compute_cancel_refund_after_fee(prepaid_balance: i128, earned_fee: i128) -> i128 {
+    prepaid_balance.saturating_sub(earned_fee.max(0)).max(0)
 }
 
 /// Mutation tail shared by single ([`do_cancel_subscription`]) and bulk
@@ -1317,12 +1318,25 @@ fn apply_cancellation(
     // counter was either already decremented (at pause time) or never
     // incremented for that state to begin with.
     let was_active = sub.status == SubscriptionStatus::Active;
+    let now = env.ledger().timestamp();
+    let original_prepaid_balance = sub.prepaid_balance;
+    let earned_fee = crate::charge_core::collect_unbilled_interval_fee(
+        env,
+        subscription_id,
+        &sub,
+        now,
+    )?;
+    let refund_amount = compute_cancel_refund_after_fee(sub.prepaid_balance, earned_fee);
+    assert_eq!(
+        refund_amount + earned_fee,
+        original_prepaid_balance,
+        "cancellation refund plus earned fee must equal prepaid_balance"
+    );
+
     transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
     if was_active {
         decrement_subscriber_active_count(env, &sub.subscriber);
     }
-    let original_prepaid_balance = sub.prepaid_balance;
-    let refund_amount = compute_cancel_refund(sub.prepaid_balance);
 
     // EFFECTS (CEI pattern): zero the prepaid balance and persist state before
     // any external interaction so a re-entrant call sees a zeroed balance.
@@ -1346,7 +1360,6 @@ fn apply_cancellation(
     // re-entrant call can interleave between them, so the escrow can never be
     // silently dropped while the subscription is marked cancelled.
     if refund_amount > 0 {
-        let now = env.ledger().timestamp();
         let released_at = now
             .checked_add(cancellation_escrow_window_secs(env))
             .ok_or(Error::Overflow)?;
@@ -1359,13 +1372,6 @@ fn apply_cancellation(
             merchant: sub.merchant.clone(),
             released_at,
         };
-
-        // Defensive: the escrowed amount must equal the prepaid balance zeroed
-        // above, or the persisted escrow would drift from the ledger.
-        assert_eq!(
-            escrow.amount, original_prepaid_balance,
-            "cancellation escrow amount must equal prepaid_balance at cancellation time"
-        );
 
         env.storage()
             .persistent()
@@ -2696,7 +2702,13 @@ pub fn do_charge_one_off(
         || sub.is_expired(now, env.ledger().sequence())
     {
         if sub.status != SubscriptionStatus::Expired {
-            transition_to(&mut sub.status, SubscriptionStatus::Expired)?;
+            crate::charge_core::transition_with_event(
+                env,
+                subscription_id,
+                &mut sub.status,
+                SubscriptionStatus::Expired,
+                now,
+            )?;
             write_subscription(env, subscription_id, &sub);
             env.events().publish(
                 (Symbol::new(env, "subscription_expired"), subscription_id),
@@ -2731,7 +2743,13 @@ pub fn do_charge_one_off(
     if let Some(cap) = sub.lifetime_cap {
         if crate::subscription::lifetime_cap_reached(cap, sub.lifetime_charged) {
             if sub.status != SubscriptionStatus::Cancelled {
-                transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+                crate::charge_core::transition_with_event(
+                    env,
+                    subscription_id,
+                    &mut sub.status,
+                    SubscriptionStatus::Cancelled,
+                    now,
+                )?;
                 write_subscription(env, subscription_id, &sub);
                 env.events().publish(
                     (Symbol::new(env, "lifetime_cap_reached"), subscription_id),
@@ -2762,7 +2780,13 @@ pub fn do_charge_one_off(
     let new_charged = safe_add(sub.lifetime_charged, amount)?;
     if let Some(cap) = sub.lifetime_cap {
         if new_charged > cap {
-            transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+            crate::charge_core::transition_with_event(
+                env,
+                subscription_id,
+                &mut sub.status,
+                SubscriptionStatus::Cancelled,
+                env.ledger().timestamp(),
+            )?;
             write_subscription(env, subscription_id, &sub);
             env.events().publish(
                 (Symbol::new(env, "lifetime_cap_reached"), subscription_id),
@@ -2836,7 +2860,13 @@ pub fn do_charge_one_off(
     };
 
     if cap_reached {
-        transition_to(&mut sub.status, SubscriptionStatus::Cancelled)?;
+        crate::charge_core::transition_with_event(
+            env,
+            subscription_id,
+            &mut sub.status,
+            SubscriptionStatus::Cancelled,
+            now,
+        )?;
 
         if let Some(cap) = sub.lifetime_cap {
             env.events().publish(
